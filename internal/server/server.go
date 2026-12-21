@@ -1,0 +1,115 @@
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/rocha-marcosm/container-lifecycle/internal/lifecycle"
+)
+
+const version = "0.1.0"
+
+// Config carries the HTTP-layer settings derived from env config in main.
+type Config struct {
+	AuthToken      string
+	AllowedOrigins []string
+	Logger         *slog.Logger
+}
+
+type listIn struct {
+	IncludeStopped *bool `json:"include_stopped,omitempty" jsonschema:"include stopped containers in the list (default true)"`
+}
+
+type getIn struct {
+	Container string `json:"container" jsonschema:"container ID or name to inspect"`
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// NewHandler builds the HTTP handler: /healthz (unauthenticated) and /mcp
+// wrapped in cross-origin protection outside optional bearer auth, so
+// cross-site browser requests get 403 before any auth check.
+//
+// CrossOriginProtection is wired externally (the SDK's own
+// CrossOriginProtection option is deprecated) and
+// DisableLocalhostProtection stays at its default false: the SDK's
+// Host-header localhost/DNS-rebinding check remains active for
+// loopback-delivered requests, while ALLOWED_ORIGINS (Origin-based, via
+// CrossOriginProtection) governs browser origins. Requests without an
+// Origin header (non-browser MCP clients) are allowed by
+// CrossOriginProtection by default.
+func NewHandler(svc *lifecycle.Service, cfg Config) (http.Handler, error) {
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	cop := http.NewCrossOriginProtection()
+	for _, origin := range cfg.AllowedOrigins {
+		if err := cop.AddTrustedOrigin(origin); err != nil {
+			return nil, fmt.Errorf("ALLOWED_ORIGINS: %w", err)
+		}
+	}
+
+	srv := mcp.NewServer(&mcp.Implementation{Name: "container-lifecycle", Version: version},
+		&mcp.ServerOptions{Logger: logger})
+
+	// Top-level generic AddTool: schema-validates input/output and maps
+	// handler errors to IsError results. Read-only discovery tools only
+	// for now; mutating tools register here in later tickets.
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "list_containers",
+		Description: "List containers on the Docker host. By default includes stopped containers.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listIn) (*mcp.CallToolResult, lifecycle.ListContainersResult, error) {
+		includeStopped := true
+		if in.IncludeStopped != nil {
+			includeStopped = *in.IncludeStopped
+		}
+		out, err := svc.ListContainers(ctx, includeStopped)
+		return nil, out, err
+	})
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_container",
+		Description: "Inspect one container by ID or name. Returns env variable names only (env_keys), never values.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getIn) (*mcp.CallToolResult, lifecycle.ContainerDetail, error) {
+		out, err := svc.GetContainer(ctx, in.Container)
+		return nil, out, err
+	})
+
+	mcpHandler := mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return srv },
+		&mcp.StreamableHTTPOptions{Stateless: true, Logger: logger})
+
+	mux := http.NewServeMux()
+	mux.Handle("GET /healthz", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok\n")
+	}))
+	mux.Handle("/mcp", cop.Handler(bearerAuth(cfg.AuthToken, mcpHandler)))
+	return mux, nil
+}
+
+// bearerAuth enforces an optional case-insensitive "Bearer" token check in
+// constant time. An empty token disables auth entirely.
+func bearerAuth(token string, next http.Handler) http.Handler {
+	if token == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scheme, provided, found := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
+		if !found || !strings.EqualFold(scheme, "Bearer") ||
+			subtle.ConstantTimeCompare([]byte(strings.TrimSpace(provided)), []byte(token)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
