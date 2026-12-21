@@ -102,10 +102,14 @@ func TestIsLoopbackAddr(t *testing.T) {
 
 func TestHealthcheckURL(t *testing.T) {
 	for addr, want := range map[string]string{
-		":8080":           "http://127.0.0.1:8080/healthz",
-		"0.0.0.0:8080":    "http://127.0.0.1:8080/healthz",
-		"[::]:9090":       "http://127.0.0.1:9090/healthz",
-		"127.0.0.1:18080": "http://127.0.0.1:18080/healthz",
+		":8080":             "http://127.0.0.1:8080/healthz",
+		"0.0.0.0:8080":      "http://127.0.0.1:8080/healthz",
+		"[::]:9090":         "http://127.0.0.1:9090/healthz",
+		"127.0.0.1:18080":   "http://127.0.0.1:18080/healthz",
+		"192.168.1.5:8080":  "http://192.168.1.5:8080/healthz",
+		"[::1]:8080":        "http://[::1]:8080/healthz",
+		"localhost:8080":    "http://localhost:8080/healthz",
+		"docker-host.lan:9": "http://docker-host.lan:9/healthz",
 	} {
 		got, err := healthcheckURL(addr)
 		if err != nil {

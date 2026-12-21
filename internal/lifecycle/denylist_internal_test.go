@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/moby/moby/api/types/container"
 	moby "github.com/moby/moby/client"
@@ -63,17 +64,47 @@ func stubHostname(name string) func() {
 	return func() { hostnameFunc = old }
 }
 
+func TestDetectByHostnameGuard(t *testing.T) {
+	ctx := context.Background()
+	mk := func(id string) *inspectStub {
+		return &inspectStub{inspect: container.InspectResponse{ID: id, Name: "/self"}}
+	}
+	cases := []struct {
+		name     string
+		hostname string
+		id       string
+		want     string
+	}{
+		{"non-hex hostname (other container name)", "other-container", internalFullID, ""},
+		{"hex but not a prefix of resolved ID", "111111111111", internalFullID, ""},
+		{"too short (<12)", "abcdef01234", internalFullID, ""},
+		{"12-char prefix", internalFullID[:12], internalFullID, internalFullID},
+		{"uppercase prefix (case-insensitive)", strings.ToUpper(internalFullID[:12]), internalFullID, internalFullID},
+		{"full ID hostname", internalFullID, internalFullID, internalFullID},
+		{"invalid resolved ID", internalFullID[:12], "not-a-valid-id", ""},
+	}
+	for _, tc := range cases {
+		if got := detectByHostname(ctx, mk(tc.id), tc.hostname); got != tc.want {
+			t.Errorf("%s: detectByHostname(%q) = %q, want %q", tc.name, tc.hostname, got, tc.want)
+		}
+	}
+	// Inspect error => "".
+	if got := detectByHostname(ctx, &inspectStub{inspectErr: errors.New("nope")}, internalFullID[:12]); got != "" {
+		t.Errorf("inspect error: got %q, want empty", got)
+	}
+}
+
 func TestDetectSelfIDHostnamePaths(t *testing.T) {
 	ctx := context.Background()
-	defer stubHostname("abc123abc123")()
+	defer stubHostname(internalFullID[:12])()
 
-	// Hostname resolves via inspect to a valid 64-char ID: accepted.
+	// Hostname resolves via inspect to a valid 64-char ID with hostname as prefix: accepted.
 	stub := &inspectStub{inspect: container.InspectResponse{ID: internalFullID, Name: "/self"}}
 	got, err := DetectSelfID(ctx, stub, "")
 	if err != nil || got != internalFullID {
 		t.Errorf("hostname ok: got=%q err=%v, want %q", got, err, internalFullID)
 	}
-	if len(stub.inspectIDs) != 1 || stub.inspectIDs[0] != "abc123abc123" {
+	if len(stub.inspectIDs) != 1 || stub.inspectIDs[0] != internalFullID[:12] {
 		t.Errorf("inspect called with %v, want [hostname]", stub.inspectIDs)
 	}
 
@@ -160,33 +191,62 @@ func TestLockSetAtomicityAndCleanup(t *testing.T) {
 
 func TestLockSetConcurrentTryLock(t *testing.T) {
 	ls := NewLockSet()
-	const n = 32
+	const n = 16
+
+	// Holder goroutine acquires and blocks until released, so exclusivity
+	// is deterministic: every contender must observe ErrContainerBusy.
+	acquired := make(chan func(), 1)
+	release := make(chan struct{})
+	go func() {
+		unlock, err := ls.TryLock("same")
+		if err != nil {
+			t.Errorf("holder TryLock: %v", err)
+			return
+		}
+		acquired <- unlock
+		<-release
+		unlock()
+	}()
+	var holderUnlock func()
+	select {
+	case holderUnlock = <-acquired:
+	case <-time.After(5 * time.Second):
+		t.Fatal("holder never acquired lock")
+	}
+	_ = holderUnlock
+
+	start := make(chan struct{})
 	results := make(chan error, n)
 	for i := 0; i < n; i++ {
 		go func() {
+			<-start
 			unlock, err := ls.TryLock("same")
 			if err == nil {
-				unlock() // release before reporting, so the count below is ordered
+				unlock() // must not happen while holder holds; reported so failure is visible
 			}
 			results <- err
 		}()
 	}
-	var ok, busy int
+	close(start)
 	for i := 0; i < n; i++ {
-		err := <-results
-		switch {
-		case err == nil:
-			ok++
-		case errors.Is(err, ErrContainerBusy):
-			busy++
-		default:
-			t.Errorf("unexpected err %v", err)
+		if err := <-results; !errors.Is(err, ErrContainerBusy) {
+			t.Errorf("contender %d while holder holds: err=%v, want ErrContainerBusy", i, err)
 		}
 	}
-	// Winner may unlock before others try, so ok>=1 is the only invariant;
-	// crucially no key is retained and no deadlock/panic occurred.
-	if ok < 1 {
-		t.Errorf("ok=%d busy=%d, want at least one winner", ok, busy)
+	close(release)
+
+	// After release, a final acquire must succeed (poll briefly for holder goroutine to unlock).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		unlock, err := ls.TryLock("same")
+		if err == nil {
+			unlock()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("lock never released after holder finished: %v", err)
+		}
+		time.Sleep(time.Millisecond)
 	}
 	if len(ls.inFlight) != 0 {
 		t.Errorf("inFlight leaked: %v", ls.inFlight)

@@ -65,7 +65,7 @@ Hardcoded in v1 (not configurable): MCP path `/mcp`, liveness path `/healthz`, d
 
 ## Tools (exactly seven)
 
-Mutating tools check the deny list and an in-flight lock, and emit a structured JSON audit record (`tool`, `target`, `resolved_id`, `outcome`, `duration_ms`) per call.
+Every tool call emits a structured JSON audit record (`tool`, `target`, `resolved_id`, `outcome`, `duration_ms`). Mutating tools additionally check the deny list and an in-flight lock.
 
 | Tool | Inputs | Behavior |
 |---|---|---|
@@ -88,7 +88,7 @@ HTTP hardening on `/mcp`: cross-origin protection (browser requests with untrust
 ## Local development
 
 ```bash
-go build ./...
+go build -o container-lifecycle ./cmd/container-lifecycle
 go vet ./...
 CGO_ENABLED=1 go test -race ./...   # race detector needs CGO; the shipped binary is CGO_ENABLED=0
 docker buildx build --platform linux/amd64,linux/arm64 .

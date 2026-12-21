@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   test:
@@ -26,6 +25,7 @@ jobs:
         run: go test -race ./...
 
   build-check:
+    needs: [test]
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     steps:
@@ -40,6 +40,10 @@ jobs:
           push: false
 
   publish:
+    needs: [test]
+    permissions:
+      contents: read
+      packages: write
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     steps:
@@ -57,7 +61,7 @@ jobs:
           images: ghcr.io/rocha-marcosm/container-lifecycle
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,enable={{is_default_branch}}
+            type=sha
             type=semver,pattern={{version}}
       - name: Build and push multi-arch
         uses: docker/build-push-action@v6

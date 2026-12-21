@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -107,36 +108,40 @@ func buildCreateOptions(ins container.InspectResponse, imageRef string) moby.Con
 		hc = *ins.HostConfig
 	}
 	// Mounts from inspect Mounts (preserves anonymous volume names etc.).
+	// Merge by Target: start from the original HostConfig mount (preserving
+	// TmpfsOptions/VolumeOptions/BindOptions etc.), then override Type/Target
+	// from the MountPoint and Source per type. Original mounts with no
+	// MountPoint match are dropped — MountPoint is truth for destinations.
 	if len(ins.Mounts) > 0 {
+		origByTarget := map[string]mount.Mount{}
+		for _, om := range hc.Mounts {
+			origByTarget[om.Target] = om
+		}
 		hc.Mounts = nil
 		dests := map[string]bool{}
 		for _, mp := range ins.Mounts {
-			m := mount.Mount{
-				Type:     mp.Type,
-				Target:   mp.Destination,
-				ReadOnly: !mp.RW || strings.Contains(mp.Mode, "ro"),
+			m, hasOrig := origByTarget[mp.Destination]
+			if !hasOrig {
+				m = mount.Mount{}
 			}
+			m.Type = mp.Type
+			m.Target = mp.Destination
+			m.ReadOnly = !mp.RW || strings.Contains(mp.Mode, "ro")
 			switch mp.Type {
 			case mount.TypeVolume:
 				m.Source = mp.Name // NOT mp.Source (daemon host path)
-				if mp.Driver != "" {
+				if !hasOrig && mp.Driver != "" {
 					m.VolumeOptions = &mount.VolumeOptions{DriverConfig: &mount.Driver{Name: mp.Driver}}
 				}
 			case mount.TypeBind:
 				m.Source = mp.Source
-				if mp.Propagation != "" {
+				if !hasOrig && mp.Propagation != "" {
 					m.BindOptions = &mount.BindOptions{Propagation: mp.Propagation}
 				}
 			case mount.TypeTmpfs:
 				m.Source = ""
 			default:
 				m.Source = mp.Source
-				if mp.Type == mount.TypeVolume {
-					m.Source = mp.Name
-				}
-			}
-			if mp.Type == mount.TypeVolume && mp.Name != "" {
-				m.Source = mp.Name
 			}
 			hc.Mounts = append(hc.Mounts, m)
 			dests[mp.Destination] = true
@@ -211,6 +216,15 @@ func secondaryNetworks(ins container.InspectResponse, opts moby.ContainerCreateO
 	return out
 }
 
+// logPhase emits a structured Info log for one update phase.
+func (s *Service) logPhase(phase, name, id string) {
+	logger := s.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Info("update_container phase", "component", "update_container", "phase", phase, "container", name, "container_id", id)
+}
+
 func hasHealthcheck(ins container.InspectResponse) bool {
 	if ins.Config == nil || ins.Config.Healthcheck == nil {
 		return false
@@ -224,11 +238,6 @@ func hasHealthcheck(ins container.InspectResponse) bool {
 		return false
 	}
 	return true
-}
-
-type updateOutcome struct {
-	result UpdateResult
-	err    error // non-nil => tool error (IsError), result ignored
 }
 
 // UpdateContainer pull-recreate-verify-rollback. Synchronous.
@@ -275,6 +284,10 @@ func (s *Service) UpdateContainer(ctx context.Context, target string, force bool
 	if imageRef == "" {
 		return UpdateResult{}, fmt.Errorf("container %q has no image reference", name)
 	}
+	if ins.HostConfig != nil && ins.HostConfig.AutoRemove {
+		return UpdateResult{}, fmt.Errorf("container %q has AutoRemove enabled; update refused (recreated container would also auto-remove on exit)", name)
+	}
+	s.logPhase("pull", name, ins.ID)
 	// Pull BEFORE touching old container. Adapter drains stream + surfaces JSON errors.
 	if err := s.docker.ImagePull(ctx, imageRef); err != nil {
 		return UpdateResult{}, fmt.Errorf("pull image %q: %w", imageRef, err)
@@ -314,12 +327,14 @@ func (s *Service) UpdateContainer(ctx context.Context, target string, force bool
 // before the rename completes are tool errors; after rename, failures go
 // through rollback and return a result.
 func (s *Service) swap(ctx context.Context, ins container.InspectResponse, name, imageRef, prevImageID, newImageID string) (UpdateResult, error) {
+	s.logPhase("stop", name, ins.ID)
 	secs := 10
 	if _, err := s.docker.ContainerStop(ctx, ins.ID, moby.ContainerStopOptions{Timeout: &secs}); err != nil {
 		// Best-effort restart; old container still has original name.
 		_, _ = s.docker.ContainerStart(ctx, ins.ID, moby.ContainerStartOptions{})
 		return UpdateResult{}, fmt.Errorf("stop container %q before update: %w", name, err)
 	}
+	s.logPhase("rename", name, ins.ID)
 	backupName := fmt.Sprintf("%s-backup-%d", name, time.Now().UnixNano())
 	if _, err := s.docker.ContainerRename(ctx, ins.ID, moby.ContainerRenameOptions{NewName: backupName}); err != nil {
 		_, _ = s.docker.ContainerStart(ctx, ins.ID, moby.ContainerStartOptions{})
@@ -331,6 +346,7 @@ func (s *Service) swap(ctx context.Context, ins container.InspectResponse, name,
 		return s.rollbackNew(ctx, ins, name, backupName, newID, prevImageID, newImageID, cause)
 	}
 
+	s.logPhase("create", name, ins.ID)
 	opts := buildCreateOptions(ins, imageRef)
 	created, err := s.docker.ContainerCreate(ctx, opts)
 	if err != nil {
@@ -339,20 +355,24 @@ func (s *Service) swap(ctx context.Context, ins container.InspectResponse, name,
 	newID = created.ID
 
 	for _, netName := range secondaryNetworks(ins, opts) {
+		s.logPhase("network_connect", name, newID)
 		ep := freshEndpoint(ins.NetworkSettings.Networks[netName], shortID(ins.ID))
 		if _, err := s.docker.NetworkConnect(ctx, netName, moby.NetworkConnectOptions{Container: newID, EndpointConfig: ep}); err != nil {
 			return fail(fmt.Errorf("connect network %q: %w", netName, err))
 		}
 	}
 
+	s.logPhase("start", name, newID)
 	if _, err := s.docker.ContainerStart(ctx, newID, moby.ContainerStartOptions{}); err != nil {
 		return fail(fmt.Errorf("start replacement container: %w", err))
 	}
 
+	s.logPhase("verify", name, newID)
 	if err := s.verify(ctx, newID, ins); err != nil {
 		return fail(err)
 	}
 
+	s.logPhase("remove_backup", name, newID)
 	// Success: remove backup (best-effort; log ERROR if it fails but new is healthy).
 	if _, err := s.docker.ContainerRemove(ctx, ins.ID, moby.ContainerRemoveOptions{Force: false, RemoveVolumes: false}); err != nil {
 		s.logger.Error("update_container: remove backup failed", "backup", backupName, "error", err)
@@ -363,7 +383,7 @@ func (s *Service) swap(ctx context.Context, ins container.InspectResponse, name,
 func (s *Service) verify(ctx context.Context, newID string, orig container.InspectResponse) error {
 	// Stability window: fail fast if container exits/OOM.
 	deadline := time.Now().Add(s.stabilityWindow)
-	for {
+	for time.Now().Before(deadline) {
 		ins, err := s.inspectState(ctx, newID)
 		if err != nil {
 			return fmt.Errorf("inspect new container during stability: %w", err)
@@ -371,15 +391,19 @@ func (s *Service) verify(ctx context.Context, newID string, orig container.Inspe
 		if ins.exited || ins.oom {
 			return fmt.Errorf("new container exited during stability window (exit=%d oom=%v)", ins.exitCode, ins.oom)
 		}
-		if time.Now().After(deadline) || !time.Now().Before(deadline) {
-			break
-		}
 		if err := sleepCtx(ctx, minDur(s.healthPoll, time.Until(deadline))); err != nil {
 			return err
 		}
-		if !time.Now().Before(deadline) {
-			break
-		}
+	}
+	// Final inspect: the last sleep may have carried us past the deadline
+	// without re-inspecting — a container that exited during that final
+	// interval must still fail verification.
+	final, err := s.inspectState(ctx, newID)
+	if err != nil {
+		return fmt.Errorf("inspect new container after stability window: %w", err)
+	}
+	if final.exited || final.oom {
+		return fmt.Errorf("new container exited during stability window (exit=%d oom=%v)", final.exitCode, final.oom)
 	}
 	if !hasHealthcheck(orig) {
 		return nil
@@ -394,20 +418,12 @@ func (s *Service) verify(ctx context.Context, newID string, orig container.Inspe
 			return fmt.Errorf("new container exited/OOM during healthcheck (exit=%d oom=%v)", ins.exitCode, ins.oom)
 		}
 		switch ins.health {
-		case string(container.Healthy), "":
-			// "" (no health reported yet) treated as pass only if no healthcheck actually reported;
-			// orig has healthcheck, so empty means not yet starting — keep polling until timeout unless healthy.
-			if ins.health == string(container.Healthy) {
-				return nil
-			}
+		case string(container.Healthy):
+			return nil
 		case string(container.Unhealthy):
 			return fmt.Errorf("new container unhealthy")
-		case string(container.Starting):
-			// keep polling
-		default:
-			if ins.health == string(container.Healthy) {
-				return nil
-			}
+		case string(container.Starting), "":
+			// Keep polling; "" means health not yet reported.
 		}
 		if !time.Now().Before(hdeadline) {
 			return fmt.Errorf("healthcheck still %q after %s", ins.health, s.healthTimeout)
@@ -472,20 +488,31 @@ func minDur(a, b time.Duration) time.Duration {
 }
 
 func (s *Service) rollbackNew(ctx context.Context, ins container.InspectResponse, name, backupName, newID, prevImageID, newImageID string, cause error) (UpdateResult, error) {
+	s.logPhase("rollback", name, ins.ID)
+	// Fresh ctx: the detached deadline may already be expired by the time
+	// rollback runs; WithoutCancel + 30s gives rollback its own budget.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	reason := cause.Error()
 	if newID != "" {
 		secs := 10
-		_, _ = s.docker.ContainerStop(ctx, newID, moby.ContainerStopOptions{Timeout: &secs})
-		_, _ = s.docker.ContainerRemove(ctx, newID, moby.ContainerRemoveOptions{Force: true, RemoveVolumes: false})
+		if _, err := s.docker.ContainerStop(rctx, newID, moby.ContainerStopOptions{Timeout: &secs}); err != nil {
+			s.logger.Error("update_container rollback: stop new container failed", "container", name, "new_id", newID, "error", err)
+			reason += "; rollback stop failed: " + err.Error()
+		}
+		if _, err := s.docker.ContainerRemove(rctx, newID, moby.ContainerRemoveOptions{Force: true, RemoveVolumes: false}); err != nil {
+			s.logger.Error("update_container rollback: remove new container failed", "container", name, "new_id", newID, "error", err)
+			reason += "; rollback remove failed: " + err.Error()
+		}
 	}
-	if _, err := s.docker.ContainerRename(ctx, ins.ID, moby.ContainerRenameOptions{NewName: name}); err != nil {
+	if _, err := s.docker.ContainerRename(rctx, ins.ID, moby.ContainerRenameOptions{NewName: name}); err != nil {
 		s.logger.Error("update_container rollback_failed: rename backup back failed", "backup", backupName, "error", err, "reason", reason)
 		return UpdateResult{Status: "rollback_failed", ID: ins.ID, Name: backupName, PreviousImageID: prevImageID, NewImageID: newImageID, Reason: reason + "; rollback rename failed: " + err.Error()}, nil
 	}
-	if _, err := s.docker.ContainerStart(ctx, ins.ID, moby.ContainerStartOptions{}); err != nil {
+	if _, err := s.docker.ContainerStart(rctx, ins.ID, moby.ContainerStartOptions{}); err != nil {
 		// Leave backup intact under its backup name (rename back, best-effort).
 		curName := name
-		if _, rerr := s.docker.ContainerRename(ctx, ins.ID, moby.ContainerRenameOptions{NewName: backupName}); rerr == nil {
+		if _, rerr := s.docker.ContainerRename(rctx, ins.ID, moby.ContainerRenameOptions{NewName: backupName}); rerr == nil {
 			curName = backupName
 		}
 		s.logger.Error("update_container rollback_failed: start backup failed", "backup", backupName, "error", err, "reason", reason)

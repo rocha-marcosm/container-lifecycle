@@ -128,10 +128,14 @@ type ListContainersResult struct {
 }
 
 func (s *Service) ListContainers(ctx context.Context, includeStopped bool) (ListContainersResult, error) {
+	start := time.Now()
+	outcome := "error"
+	defer func() { s.audit(start, "list_containers", "", "", outcome) }()
 	res, err := s.docker.ContainerList(ctx, moby.ContainerListOptions{All: includeStopped})
 	if err != nil {
 		return ListContainersResult{}, fmt.Errorf("list containers: %w", err)
 	}
+	outcome = "ok"
 	out := ListContainersResult{Containers: []ContainerSummary{}}
 	for _, c := range res.Items {
 		name := ""
@@ -184,6 +188,10 @@ type ContainerDetail struct {
 // Labels and Healthcheck.Test are deliberately not returned (documented v1
 // limitation; no regex scrubbing).
 func (s *Service) GetContainer(ctx context.Context, target string) (ContainerDetail, error) {
+	start := time.Now()
+	outcome := "error"
+	var resolvedID string
+	defer func() { s.audit(start, "get_container", target, resolvedID, outcome) }()
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return ContainerDetail{}, fmt.Errorf("container is required")
@@ -193,6 +201,8 @@ func (s *Service) GetContainer(ctx context.Context, target string) (ContainerDet
 		return ContainerDetail{}, fmt.Errorf("inspect container %q: %w", target, err)
 	}
 	ins := res.Container
+	resolvedID = ins.ID
+	outcome = "ok"
 	d := ContainerDetail{
 		ID: ins.ID, Name: strings.TrimPrefix(ins.Name, "/"),
 		ImageID: ins.Image, Mounts: []MountInfo{}, Networks: []string{}, EnvKeys: []string{},

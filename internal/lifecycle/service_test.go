@@ -662,6 +662,66 @@ func TestAuditLogPerOutcome(t *testing.T) {
 	}
 }
 
+func TestAuditReadOnlyTools(t *testing.T) {
+	ctx := context.Background()
+	find := func(recs []map[string]any, tool string) map[string]any {
+		for _, r := range recs {
+			if r["tool"] == tool {
+				return r
+			}
+		}
+		return nil
+	}
+	checkFields := func(t *testing.T, r map[string]any, tool, target, outcome string) {
+		t.Helper()
+		if r == nil {
+			t.Fatalf("no audit record for %s", tool)
+		}
+		for _, k := range []string{"tool", "target", "resolved_id", "outcome", "duration_ms"} {
+			if _, ok := r[k]; !ok {
+				t.Errorf("%s audit missing %q: %v", tool, k, r)
+			}
+		}
+		if r["tool"] != tool || r["target"] != target || r["outcome"] != outcome {
+			t.Errorf("audit = tool:%v target:%v outcome:%v, want %s/%s/%s (%v)", r["tool"], r["target"], r["outcome"], tool, target, outcome, r)
+		}
+	}
+
+	// list ok: target ""
+	buf := &lockedBuffer{}
+	f := &fakeDocker{summaries: []container.Summary{{ID: fullID, Names: []string{"/web"}, Image: "nginx", Status: "Up"}}}
+	svc := lifecycle.NewService(f, nil, "", lifecycle.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))))
+	if _, err := svc.ListContainers(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	checkFields(t, find(buf.lines(), "list_containers"), "list_containers", "", "ok")
+
+	// get ok: target param
+	buf = &lockedBuffer{}
+	f2 := &fakeDocker{inspect: runningInspect(fullID, "web", true)}
+	svc = lifecycle.NewService(f2, nil, "", lifecycle.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))))
+	if _, err := svc.GetContainer(ctx, "web"); err != nil {
+		t.Fatal(err)
+	}
+	r := find(buf.lines(), "get_container")
+	checkFields(t, r, "get_container", "web", "ok")
+	if r["resolved_id"] != fullID {
+		t.Errorf("get resolved_id=%v want %s", r["resolved_id"], fullID)
+	}
+
+	// get error
+	buf = &lockedBuffer{}
+	svc = lifecycle.NewService(&fakeDocker{inspectErr: errors.New("no such")}, nil, "", lifecycle.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))))
+	_, _ = svc.GetContainer(ctx, "missing")
+	checkFields(t, find(buf.lines(), "get_container"), "get_container", "missing", "error")
+
+	// list error
+	buf = &lockedBuffer{}
+	svc = lifecycle.NewService(&fakeDocker{listErr: errors.New("gone")}, nil, "", lifecycle.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))))
+	_, _ = svc.ListContainers(ctx, true)
+	checkFields(t, find(buf.lines(), "list_containers"), "list_containers", "", "error")
+}
+
 func TestDetectSelfIDExplicitPaths(t *testing.T) {
 	ctx := context.Background()
 

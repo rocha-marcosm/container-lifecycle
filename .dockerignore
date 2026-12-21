@@ -1,7 +1,6 @@
 .git
 docs/
 *.md
-*_report.md
 *_test.go
 testdata/
 *.log

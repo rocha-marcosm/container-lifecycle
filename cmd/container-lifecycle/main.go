@@ -46,7 +46,9 @@ func run() int {
 
 	// Self-detection: an explicit SELF_CONTAINER_ID that cannot be
 	// inspected fails startup; otherwise fall back to the hostname.
-	selfID, err := lifecycle.DetectSelfID(context.Background(), docker, cfg.SelfContainerID)
+	detectCtx, detectCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	selfID, err := lifecycle.DetectSelfID(detectCtx, docker, cfg.SelfContainerID)
+	detectCancel()
 	if err != nil {
 		logger.Error("self-detection failed", "error", err)
 		return 1
@@ -65,7 +67,11 @@ func run() int {
 		return 1
 	}
 
-	httpServer := &http.Server{Addr: cfg.ListenAddr, Handler: handler, WriteTimeout: 0}
+	httpServer := &http.Server{
+		Addr: cfg.ListenAddr, Handler: handler,
+		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second,
+		WriteTimeout: 0, // MCP streams / long updates must not be cut by WriteTimeout
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -81,16 +87,24 @@ func run() int {
 		}
 		return 0
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+		// (a) Short-grace Shutdown only closes the listener / finishes idle
+		// connections; it must not consume the drain budget waiting on an
+		// in-flight update handler.
+		// (b) Drain detached updates with a FRESH context, then exit 0 in all
+		// non-fatal paths — never return while a detached update is still
+		// within its drain budget merely because Shutdown timed out.
 		logger.Info("shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
-			logger.Error("http shutdown", "error", err)
-			return 1
+			logger.Warn("http shutdown grace timed out; closing server", "error", err)
+			_ = httpServer.Close()
 		}
-		if !svc.DrainDetached(shutdownCtx) {
-			logger.Warn("detached update still running after shutdown timeout")
+		cancel()
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if !svc.DrainDetached(drainCtx) {
+			logger.Warn("detached update still running")
 		}
+		drainCancel()
 		return 0
 	}
 }
