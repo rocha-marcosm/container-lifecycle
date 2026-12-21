@@ -83,15 +83,19 @@ func isLoopbackAddr(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// healthcheckURL normalizes any LISTEN_ADDR (including wildcards) to a
-// loopback /healthz URL.
+// healthcheckURL builds the /healthz URL to probe. Wildcard/empty hosts
+// ("", 0.0.0.0, ::) are substituted with 127.0.0.1; specific hosts (an IP,
+// [::1], localhost, a name) are probed as configured.
 func healthcheckURL(listenAddr string) (string, error) {
-	_, port, err := net.SplitHostPort(listenAddr)
+	host, port, err := net.SplitHostPort(listenAddr)
 	if err != nil {
 		return "", fmt.Errorf("parse LISTEN_ADDR %q: %w", listenAddr, err)
 	}
 	if port == "" {
 		return "", fmt.Errorf("parse LISTEN_ADDR %q: missing port", listenAddr)
 	}
-	return "http://" + net.JoinHostPort("127.0.0.1", port) + "/healthz", nil
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/healthz", nil
 }

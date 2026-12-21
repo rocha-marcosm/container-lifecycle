@@ -39,11 +39,26 @@ func DetectSelfID(ctx context.Context, client DockerClient, explicitID string) (
 	if err != nil || strings.TrimSpace(host) == "" {
 		return "", nil
 	}
-	res, err := client.ContainerInspect(ctx, strings.TrimSpace(host), moby.ContainerInspectOptions{})
-	if err != nil || !isValidContainerID(res.Container.ID) {
-		return "", nil
+	return detectByHostname(ctx, client, strings.TrimSpace(host)), nil
+}
+
+// detectByHostname accepts a hostname only if it is at least 12 hex chars
+// AND is a case-insensitive prefix of the resolved container ID. This stops
+// an unrelated container's name (which Docker would happily resolve via
+// inspect) from being mistaken for this server's own container.
+func detectByHostname(ctx context.Context, client DockerClient, hostname string) string {
+	hostname = strings.TrimSpace(hostname)
+	if len(hostname) < 12 || !isHex(strings.ToLower(hostname)) {
+		return ""
 	}
-	return res.Container.ID, nil
+	res, err := client.ContainerInspect(ctx, hostname, moby.ContainerInspectOptions{})
+	if err != nil || !isValidContainerID(res.Container.ID) {
+		return ""
+	}
+	if !strings.HasPrefix(strings.ToLower(res.Container.ID), strings.ToLower(hostname)) {
+		return ""
+	}
+	return res.Container.ID
 }
 
 // isValidContainerID reports whether s is a 64-character hex container ID.

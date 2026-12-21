@@ -1,7 +1,6 @@
 package lifecycle_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -51,6 +50,14 @@ type updFake struct {
 	oomKilled   bool
 	healthSeq   []container.HealthStatus
 
+	// review-fix test hooks
+	exitedDelay       time.Duration // if >0, inspect(new) reports exited once this long after create
+	createdAt         time.Time
+	renameFailOnCall  int // 1-indexed ContainerRename call to fail; 0 = never
+	renameCalls       int
+	rollbackStopErr   error // ContainerStop(newID) error (rollback path)
+	rollbackRemoveErr error // ContainerRemove(newID) error (rollback path)
+
 	connects    []netConnectCall
 	renames     [][2]string
 	removes     []removeCall
@@ -85,6 +92,11 @@ func (f *updFake) ContainerInspect(_ context.Context, target string, _ moby.Cont
 		ins.Name = "/" + f.newName
 		ins.Image = f.imgID
 		st := &container.State{Status: container.StateRunning, Running: f.newRunning}
+		if f.exitedDelay > 0 && !f.createdAt.IsZero() && time.Since(f.createdAt) >= f.exitedDelay {
+			st.Status = container.StateExited
+			st.Running = false
+			st.ExitCode = 1
+		}
 		if f.newExited {
 			st.Status = container.StateExited
 			st.Running = false
@@ -149,9 +161,13 @@ func (f *updFake) ContainerStop(_ context.Context, id string, _ moby.ContainerSt
 		f.oldRunning = false
 	}
 	hook := f.stopHook
+	stopErr := f.rollbackStopErr
 	f.mu.Unlock()
 	if hook != nil {
 		hook()
+	}
+	if id == f.newID && stopErr != nil {
+		return moby.ContainerStopResult{}, stopErr
 	}
 	return moby.ContainerStopResult{}, nil
 }
@@ -171,6 +187,9 @@ func (f *updFake) ContainerRemove(_ context.Context, id string, o moby.Container
 		f.created = false
 		f.newRunning = false
 	}
+	if id == f.newID && f.rollbackRemoveErr != nil {
+		return moby.ContainerRemoveResult{}, f.rollbackRemoveErr
+	}
 	return moby.ContainerRemoveResult{}, nil
 }
 
@@ -179,6 +198,10 @@ func (f *updFake) ContainerRename(_ context.Context, id string, o moby.Container
 	defer f.mu.Unlock()
 	f.sequence = append(f.sequence, "rename:"+o.NewName)
 	f.renames = append(f.renames, [2]string{id, o.NewName})
+	f.renameCalls++
+	if f.renameFailOnCall > 0 && f.renameCalls == f.renameFailOnCall {
+		return moby.ContainerRenameResult{}, errors.New("rename boom")
+	}
 	f.oldName = o.NewName
 	if id == f.oldID {
 		f.backupID = f.oldID
@@ -195,6 +218,7 @@ func (f *updFake) ContainerCreate(_ context.Context, o moby.ContainerCreateOptio
 	if err == nil && !f.created {
 		f.created = true
 		f.newName = o.Name
+		f.createdAt = time.Now()
 	}
 	f.mu.Unlock()
 	if hook != nil {
@@ -553,5 +577,128 @@ func TestUpdateDenied(t *testing.T) {
 	if len(f.stops) != 0 {
 		t.Errorf("denied update touched docker")
 	}
-	_ = bytes.MinRead
+}
+
+func TestUpdatePreservesOriginalMountOptions(t *testing.T) {
+	ins := updateInspect()
+	ins.HostConfig.Mounts = []mount.Mount{
+		{Type: mount.TypeVolume, Source: "ignored", Target: "/data", VolumeOptions: &mount.VolumeOptions{NoCopy: true}},
+		{Type: mount.TypeTmpfs, Target: "/run/tmp", TmpfsOptions: &mount.TmpfsOptions{SizeBytes: 12345}},
+		{Type: mount.TypeBind, Source: "/ignored", Target: "/etc/conf", BindOptions: &mount.BindOptions{Propagation: mount.Propagation("rslave")}},
+		{Type: mount.TypeTmpfs, Target: "/orphan", TmpfsOptions: &mount.TmpfsOptions{SizeBytes: 999}},
+	}
+	f := newUpdFake(ins)
+	svc := updateSvc(f)
+	out, err := svc.UpdateContainer(context.Background(), "web", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Status != "updated" {
+		t.Fatalf("out=%+v", out)
+	}
+	byTarget := map[string]mount.Mount{}
+	for _, m := range f.createOpts.HostConfig.Mounts {
+		byTarget[m.Target] = m
+	}
+	if _, ok := byTarget["/orphan"]; ok {
+		t.Errorf("orphan original mount (no MountPoint) kept: %v", f.createOpts.HostConfig.Mounts)
+	}
+	if m := byTarget["/run/tmp"]; m.TmpfsOptions == nil || m.TmpfsOptions.SizeBytes != 12345 {
+		t.Errorf("tmpfs mount = %+v, want TmpfsOptions.SizeBytes=12345 preserved", m)
+	}
+	if m := byTarget["/data"]; m.VolumeOptions == nil || !m.VolumeOptions.NoCopy {
+		t.Errorf("volume mount = %+v, want VolumeOptions.NoCopy preserved", m)
+	}
+	if m := byTarget["/data"]; m.Source != "anonvol123" {
+		t.Errorf("volume source = %q, want MountPoint.Name anonvol123", m.Source)
+	}
+	if m := byTarget["/etc/conf"]; m.BindOptions == nil || m.BindOptions.Propagation != "rslave" {
+		t.Errorf("bind mount = %+v, want BindOptions.Propagation preserved", m)
+	}
+	if m := byTarget["/etc/conf"]; m.Source != "/host/conf" {
+		t.Errorf("bind source = %q, want MountPoint.Source /host/conf", m.Source)
+	}
+}
+
+func TestUpdateRefusesAutoRemove(t *testing.T) {
+	ins := updateInspect()
+	ins.HostConfig.AutoRemove = true
+	f := newUpdFake(ins)
+	svc := updateSvc(f)
+	_, err := svc.UpdateContainer(context.Background(), "web", false)
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "autoremove") {
+		t.Fatalf("AutoRemove refusal err=%v, want autoremove error", err)
+	}
+	if f.pulledRef != "" || len(f.stops) != 0 || f.created {
+		t.Errorf("AutoRemove update touched docker before refusal: pulled=%q stops=%v created=%v", f.pulledRef, f.stops, f.created)
+	}
+}
+
+func TestUpdateRollbackRenameBackFailure(t *testing.T) {
+	f := newUpdFake(updateInspect())
+	f.startNewErr = errors.New("start boom")
+	f.renameFailOnCall = 2 // 1st: rename to backup; 2nd: rename back in rollback
+	svc := updateSvc(f)
+	out, err := svc.UpdateContainer(context.Background(), "web", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Status != "rollback_failed" {
+		t.Fatalf("out=%+v want rollback_failed", out)
+	}
+	if !strings.Contains(out.Reason, "rename") {
+		t.Errorf("Reason=%q, want mention of rename failure", out.Reason)
+	}
+	if !strings.HasPrefix(f.oldName, "web-backup-") {
+		t.Errorf("backup left name=%q, want web-backup-*", f.oldName)
+	}
+	if !f.removedIDs[otherID] {
+		t.Errorf("new container not removed: removed=%v", f.removedIDs)
+	}
+}
+
+func TestUpdateRollbackStopRemoveErrorsCaptured(t *testing.T) {
+	buf := &lockedBuffer{}
+	f := newUpdFake(updateInspect())
+	f.startNewErr = errors.New("start boom")
+	f.rollbackStopErr = errors.New("rollback stop boom")
+	f.rollbackRemoveErr = errors.New("rollback remove boom")
+	svc := lifecycle.NewService(f, nil, "", lifecycle.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))), lifecycle.WithUpdateTimings(20*time.Millisecond, 5*time.Millisecond, 60*time.Millisecond))
+	out, err := svc.UpdateContainer(context.Background(), "web", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Status != "rolled_back" {
+		t.Fatalf("out=%+v want rolled_back", out)
+	}
+	if !strings.Contains(out.Reason, "rollback stop") || !strings.Contains(out.Reason, "rollback remove boom") {
+		t.Errorf("Reason=%q, want rollback stop/remove errors captured", out.Reason)
+	}
+	found := false
+	for _, r := range buf.lines() {
+		if r["level"] == "ERROR" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no ERROR log for rollback stop/remove failures: %v", buf.lines())
+	}
+}
+
+func TestUpdateFinalStabilityInspectCatchesLateExit(t *testing.T) {
+	f := newUpdFake(updateInspect())
+	// Container exits during the last stability interval (18ms into a 20ms window):
+	// polls before the deadline still see it running; only a final inspect catches it.
+	f.exitedDelay = 18 * time.Millisecond
+	svc := updateSvc(f)
+	out, err := svc.UpdateContainer(context.Background(), "web", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Status != "rolled_back" {
+		t.Fatalf("out=%+v, want rolled_back (final stability inspect must catch late exit)", out)
+	}
+	if f.oldName != "web" || !f.runningByID[fullID] {
+		t.Errorf("backup not restored: name=%q running=%v", f.oldName, f.runningByID[fullID])
+	}
 }
