@@ -30,6 +30,25 @@ type getIn struct {
 	Container string `json:"container" jsonschema:"container ID or name to inspect"`
 }
 
+type startIn struct {
+	Container string `json:"container" jsonschema:"container ID or name to start"`
+}
+
+type stopIn struct {
+	Container      string `json:"container" jsonschema:"container ID or name to stop"`
+	TimeoutSeconds *int   `json:"timeout_seconds,omitempty" jsonschema:"seconds to wait before killing the container (default 10, 0 kills immediately)"`
+}
+
+type restartIn struct {
+	Container      string `json:"container" jsonschema:"container ID or name to restart"`
+	TimeoutSeconds *int   `json:"timeout_seconds,omitempty" jsonschema:"seconds to wait before killing the container on restart (default 10, 0 kills immediately)"`
+}
+
+type removeIn struct {
+	Container string `json:"container" jsonschema:"container ID or name to remove"`
+	Force     bool   `json:"force,omitempty" jsonschema:"stop the container first if it is running (default false); volumes are always left untouched"`
+}
+
 func boolPtr(b bool) *bool { return &b }
 
 // NewHandler builds the HTTP handler: /healthz (unauthenticated) and /mcp
@@ -60,8 +79,8 @@ func NewHandler(svc *lifecycle.Service, cfg Config) (http.Handler, error) {
 		&mcp.ServerOptions{Logger: logger})
 
 	// Top-level generic AddTool: schema-validates input/output and maps
-	// handler errors to IsError results. Read-only discovery tools only
-	// for now; mutating tools register here in later tickets.
+	// handler errors to IsError results. Two read-only discovery tools
+	// plus the four mutating lifecycle tools (update_container is #4).
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_containers",
 		Description: "List containers on the Docker host. By default includes stopped containers.",
@@ -80,6 +99,38 @@ func NewHandler(svc *lifecycle.Service, cfg Config) (http.Handler, error) {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getIn) (*mcp.CallToolResult, lifecycle.ContainerDetail, error) {
 		out, err := svc.GetContainer(ctx, in.Container)
+		return nil, out, err
+	})
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "start_container",
+		Description: "Start a container by ID or name. Blocked for deny-listed containers (including this server's own container).",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in startIn) (*mcp.CallToolResult, lifecycle.MutationResult, error) {
+		out, err := svc.StartContainer(ctx, in.Container)
+		return nil, out, err
+	})
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "stop_container",
+		Description: "Stop a container by ID or name, waiting up to timeout_seconds (default 10; 0 allowed; negative rejected).",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in stopIn) (*mcp.CallToolResult, lifecycle.MutationResult, error) {
+		out, err := svc.StopContainer(ctx, in.Container, in.TimeoutSeconds)
+		return nil, out, err
+	})
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "restart_container",
+		Description: "Restart a container by ID or name, waiting up to timeout_seconds for the stop phase (default 10; 0 allowed; negative rejected).",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in restartIn) (*mcp.CallToolResult, lifecycle.MutationResult, error) {
+		out, err := svc.RestartContainer(ctx, in.Container, in.TimeoutSeconds)
+		return nil, out, err
+	})
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "remove_container",
+		Description: "Remove a container by ID or name. Refuses running containers unless force=true (then stops with a 10s timeout first). Volumes are always left untouched.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(false)},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in removeIn) (*mcp.CallToolResult, lifecycle.MutationResult, error) {
+		out, err := svc.RemoveContainer(ctx, in.Container, in.Force)
 		return nil, out, err
 	})
 

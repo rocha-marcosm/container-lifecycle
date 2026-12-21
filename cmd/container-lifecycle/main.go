@@ -44,10 +44,19 @@ func run() int {
 	}
 	defer closeDocker()
 
-	// Self-ID auto-detection (DetectSelfID) lands with deny-list
-	// enforcement in ticket #3; for now SELF_CONTAINER_ID is passed
-	// through as an explicit deny entry.
-	svc := lifecycle.NewService(docker, cfg.DenyList, cfg.SelfContainerID)
+	// Self-detection: an explicit SELF_CONTAINER_ID that cannot be
+	// inspected fails startup; otherwise fall back to the hostname.
+	selfID, err := lifecycle.DetectSelfID(context.Background(), docker, cfg.SelfContainerID)
+	if err != nil {
+		logger.Error("self-detection failed", "error", err)
+		return 1
+	}
+	if selfID == "" {
+		logger.Warn("automatic self-protection inactive: could not detect own container ID; set SELF_CONTAINER_ID to enable self-protection")
+	} else {
+		logger.Info("self container detected", "self_id", selfID)
+	}
+	svc := lifecycle.NewService(docker, cfg.DenyList, selfID, lifecycle.WithLogger(logger))
 	handler, err := server.NewHandler(svc, server.Config{
 		AuthToken: cfg.AuthToken, AllowedOrigins: cfg.AllowedOrigins, Logger: logger,
 	})
