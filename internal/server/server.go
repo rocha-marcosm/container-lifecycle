@@ -49,6 +49,11 @@ type removeIn struct {
 	Force     bool   `json:"force,omitempty" jsonschema:"stop the container first if it is running (default false); volumes are always left untouched"`
 }
 
+type updateIn struct {
+	Container string `json:"container" jsonschema:"container ID or name to update to the latest image"`
+	Force     bool   `json:"force,omitempty" jsonschema:"recreate even if the pulled image digest is unchanged (default false)"`
+}
+
 func boolPtr(b bool) *bool { return &b }
 
 // NewHandler builds the HTTP handler: /healthz (unauthenticated) and /mcp
@@ -79,8 +84,7 @@ func NewHandler(svc *lifecycle.Service, cfg Config) (http.Handler, error) {
 		&mcp.ServerOptions{Logger: logger})
 
 	// Top-level generic AddTool: schema-validates input/output and maps
-	// handler errors to IsError results. Two read-only discovery tools
-	// plus the four mutating lifecycle tools (update_container is #4).
+	// handler errors to IsError results. Exactly seven tools.
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_containers",
 		Description: "List containers on the Docker host. By default includes stopped containers.",
@@ -131,6 +135,14 @@ func NewHandler(svc *lifecycle.Service, cfg Config) (http.Handler, error) {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in removeIn) (*mcp.CallToolResult, lifecycle.MutationResult, error) {
 		out, err := svc.RemoveContainer(ctx, in.Container, in.Force)
+		return nil, out, err
+	})
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "update_container",
+		Description: "Update a container to the latest image: pull, stop/rename backup, recreate preserving config/mounts/networks, wait 10s stability + healthcheck, roll back on failure. Returns updated/already_up_to_date/rolled_back/rollback_failed.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(false)},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in updateIn) (*mcp.CallToolResult, lifecycle.UpdateResult, error) {
+		out, err := svc.UpdateContainer(ctx, in.Container, in.Force)
 		return nil, out, err
 	})
 
