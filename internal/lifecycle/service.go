@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moby/moby/api/types/container"
@@ -20,6 +21,13 @@ type Service struct {
 	matcher Matcher
 	locks   *LockSet
 	logger  *slog.Logger
+
+	// update state (ticket #4)
+	wg              sync.WaitGroup
+	stabilityWindow time.Duration
+	healthPoll      time.Duration
+	healthTimeout   time.Duration
+	detachedTimeout time.Duration
 }
 
 // Option configures a Service.
@@ -40,10 +48,14 @@ func WithLogger(logger *slog.Logger) Option {
 // flag and mutating-call enforcement.
 func NewService(docker DockerClient, denyList []string, selfID string, opts ...Option) *Service {
 	s := &Service{
-		docker:  docker,
-		matcher: NewMatcher(denyList, selfID),
-		locks:   NewLockSet(),
-		logger:  slog.Default(),
+		docker:          docker,
+		matcher:         NewMatcher(denyList, selfID),
+		locks:           NewLockSet(),
+		logger:          slog.Default(),
+		stabilityWindow: 10 * time.Second,
+		healthPoll:      time.Second,
+		healthTimeout:   120 * time.Second,
+		detachedTimeout: 5 * time.Minute,
 	}
 	for _, opt := range opts {
 		opt(s)

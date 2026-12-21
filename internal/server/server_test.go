@@ -120,7 +120,7 @@ func connect(t *testing.T, url string) *mcp.ClientSession {
 	return cs
 }
 
-func TestToolsListExactlySix(t *testing.T) {
+func TestToolsListExactlySeven(t *testing.T) {
 	ts, _ := newTestServer(t, server.Config{})
 	cs := connect(t, ts.URL)
 
@@ -128,8 +128,8 @@ func TestToolsListExactlySix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Tools) != 6 {
-		t.Fatalf("tools/list returned %d tools, want exactly 6", len(res.Tools))
+	if len(res.Tools) != 7 {
+		t.Fatalf("tools/list returned %d tools, want exactly 7", len(res.Tools))
 	}
 	seen := map[string]*mcp.Tool{}
 	for _, tool := range res.Tools {
@@ -140,7 +140,7 @@ func TestToolsListExactlySix(t *testing.T) {
 	}
 	wantReadOnly := map[string]bool{
 		"list_containers": true, "get_container": true,
-		"start_container": false, "stop_container": false, "restart_container": false, "remove_container": false,
+		"start_container": false, "stop_container": false, "restart_container": false, "remove_container": false, "update_container": false,
 	}
 	for name, ro := range wantReadOnly {
 		tool, ok := seen[name]
@@ -152,8 +152,8 @@ func TestToolsListExactlySix(t *testing.T) {
 			t.Errorf("tool %s: ReadOnlyHint=%v, want %v", name, tool.Annotations.ReadOnlyHint, ro)
 		}
 	}
-	if _, ok := seen["update_container"]; ok {
-		t.Error("update_container registered early (ticket #4), want absent in #3")
+	if _, ok := seen["update_container"]; !ok {
+		t.Error("update_container missing (#4)")
 	}
 	if d := seen["remove_container"].Annotations.DestructiveHint; d == nil || !*d {
 		t.Errorf("remove_container: DestructiveHint=%v, want true", d)

@@ -81,14 +81,15 @@ func run() int {
 		}
 		return 0
 	case <-ctx.Done():
-		// Basic graceful shutdown for now; ticket #4 adds draining the
-		// lifecycle WaitGroup for detached updates alongside this.
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		logger.Info("shutting down")
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
 			logger.Error("http shutdown", "error", err)
 			return 1
+		}
+		if !svc.DrainDetached(shutdownCtx) {
+			logger.Warn("detached update still running after shutdown timeout")
 		}
 		return 0
 	}
