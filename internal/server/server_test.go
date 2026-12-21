@@ -22,6 +22,27 @@ type stubDocker struct {
 	listOptsSet bool
 	lastAll     bool
 	inspects    int
+	starts      int
+	stops       []stopRec
+	restarts    []stopRec
+	removes     []removeRec
+}
+
+type stopRec struct {
+	id      string
+	timeout *int
+}
+type removeRec struct {
+	id   string
+	opts moby.ContainerRemoveOptions
+}
+
+func timeoutVal(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func (s *stubDocker) ContainerList(_ context.Context, o moby.ContainerListOptions) (moby.ContainerListResult, error) {
@@ -42,17 +63,21 @@ func (s *stubDocker) ContainerInspect(_ context.Context, _ string, _ moby.Contai
 		State:  &container.State{Status: container.StateRunning, Health: &container.Health{Status: container.Healthy}},
 	}}, nil
 }
-func (s *stubDocker) ContainerStart(context.Context, string, moby.ContainerStartOptions) (moby.ContainerStartResult, error) {
-	return moby.ContainerStartResult{}, errors.New("stub: unused")
+func (s *stubDocker) ContainerStart(_ context.Context, _ string, _ moby.ContainerStartOptions) (moby.ContainerStartResult, error) {
+	s.starts++
+	return moby.ContainerStartResult{}, nil
 }
-func (s *stubDocker) ContainerStop(context.Context, string, moby.ContainerStopOptions) (moby.ContainerStopResult, error) {
-	return moby.ContainerStopResult{}, errors.New("stub: unused")
+func (s *stubDocker) ContainerStop(_ context.Context, id string, o moby.ContainerStopOptions) (moby.ContainerStopResult, error) {
+	s.stops = append(s.stops, stopRec{id: id, timeout: timeoutVal(o.Timeout)})
+	return moby.ContainerStopResult{}, nil
 }
-func (s *stubDocker) ContainerRestart(context.Context, string, moby.ContainerRestartOptions) (moby.ContainerRestartResult, error) {
-	return moby.ContainerRestartResult{}, errors.New("stub: unused")
+func (s *stubDocker) ContainerRestart(_ context.Context, id string, o moby.ContainerRestartOptions) (moby.ContainerRestartResult, error) {
+	s.restarts = append(s.restarts, stopRec{id: id, timeout: timeoutVal(o.Timeout)})
+	return moby.ContainerRestartResult{}, nil
 }
-func (s *stubDocker) ContainerRemove(context.Context, string, moby.ContainerRemoveOptions) (moby.ContainerRemoveResult, error) {
-	return moby.ContainerRemoveResult{}, errors.New("stub: unused")
+func (s *stubDocker) ContainerRemove(_ context.Context, id string, o moby.ContainerRemoveOptions) (moby.ContainerRemoveResult, error) {
+	s.removes = append(s.removes, removeRec{id: id, opts: o})
+	return moby.ContainerRemoveResult{}, nil
 }
 func (s *stubDocker) ContainerRename(context.Context, string, moby.ContainerRenameOptions) (moby.ContainerRenameResult, error) {
 	return moby.ContainerRenameResult{}, errors.New("stub: unused")
@@ -95,7 +120,7 @@ func connect(t *testing.T, url string) *mcp.ClientSession {
 	return cs
 }
 
-func TestToolsListExactlyTwoReadOnly(t *testing.T) {
+func TestToolsListExactlySix(t *testing.T) {
 	ts, _ := newTestServer(t, server.Config{})
 	cs := connect(t, ts.URL)
 
@@ -103,19 +128,39 @@ func TestToolsListExactlyTwoReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Tools) != 2 {
-		t.Fatalf("tools/list returned %d tools, want exactly 2", len(res.Tools))
+	if len(res.Tools) != 6 {
+		t.Fatalf("tools/list returned %d tools, want exactly 6", len(res.Tools))
 	}
 	seen := map[string]*mcp.Tool{}
 	for _, tool := range res.Tools {
 		seen[tool.Name] = tool
-		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
-			t.Errorf("tool %s: ReadOnlyHint not true (%+v)", tool.Name, tool.Annotations)
+		if tool.Annotations == nil {
+			t.Fatalf("tool %s: annotations missing", tool.Name)
 		}
 	}
-	for _, want := range []string{"list_containers", "get_container"} {
-		if _, ok := seen[want]; !ok {
-			t.Errorf("missing tool %s (have %v)", want, seen)
+	wantReadOnly := map[string]bool{
+		"list_containers": true, "get_container": true,
+		"start_container": false, "stop_container": false, "restart_container": false, "remove_container": false,
+	}
+	for name, ro := range wantReadOnly {
+		tool, ok := seen[name]
+		if !ok {
+			t.Errorf("missing tool %s (have %v)", name, seen)
+			continue
+		}
+		if tool.Annotations.ReadOnlyHint != ro {
+			t.Errorf("tool %s: ReadOnlyHint=%v, want %v", name, tool.Annotations.ReadOnlyHint, ro)
+		}
+	}
+	if _, ok := seen["update_container"]; ok {
+		t.Error("update_container registered early (ticket #4), want absent in #3")
+	}
+	if d := seen["remove_container"].Annotations.DestructiveHint; d == nil || !*d {
+		t.Errorf("remove_container: DestructiveHint=%v, want true", d)
+	}
+	for _, name := range []string{"start_container", "stop_container", "restart_container"} {
+		if d := seen[name].Annotations.DestructiveHint; d != nil && *d {
+			t.Errorf("%s: DestructiveHint=true, want false/nil", name)
 		}
 	}
 	// Parameter descriptions come from jsonschema tags.
@@ -156,6 +201,89 @@ func TestCallListAndGetEnvKeysOnly(t *testing.T) {
 	}
 	if !strings.Contains(string(b), "SECRET_TOKEN") {
 		t.Errorf("get_container payload missing env_keys: %s", b)
+	}
+}
+
+func TestCallMutatingTools(t *testing.T) {
+	ts, stub := newTestServer(t, server.Config{})
+	cs := connect(t, ts.URL)
+	ctx := context.Background()
+	call := func(name string, args map[string]any) *mcp.CallToolResult {
+		t.Helper()
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return res
+	}
+
+	// start (container is running in fixture; stub start just records)
+	res := call("start_container", map[string]any{"container": "web"})
+	if res.IsError {
+		t.Fatalf("start_container IsError: %+v", res)
+	}
+	if stub.starts != 1 {
+		t.Errorf("starts = %d, want 1", stub.starts)
+	}
+
+	// stop omitted timeout -> docker receives 10
+	res = call("stop_container", map[string]any{"container": "web"})
+	if res.IsError {
+		t.Fatalf("stop_container IsError: %+v", res)
+	}
+	b, _ := json.Marshal(res.StructuredContent)
+	if !strings.Contains(string(b), `"stopped"`) {
+		t.Errorf("stop structured = %s, want status stopped", b)
+	}
+	if len(stub.stops) != 1 || stub.stops[0].timeout == nil || *stub.stops[0].timeout != 10 {
+		t.Errorf("stops = %+v, want one 10s stop", stub.stops)
+	}
+
+	// stop explicit 0 -> docker receives 0
+	res = call("stop_container", map[string]any{"container": "web", "timeout_seconds": 0})
+	if res.IsError || len(stub.stops) != 2 || stub.stops[1].timeout == nil || *stub.stops[1].timeout != 0 {
+		t.Errorf("stop 0: res=%+v stops=%+v", res, stub.stops)
+	}
+
+	// stop negative -> IsError, no new docker call
+	res = call("stop_container", map[string]any{"container": "web", "timeout_seconds": -1})
+	if !res.IsError {
+		t.Errorf("stop -1: IsError=false, want true (%+v)", res)
+	}
+	if len(stub.stops) != 2 {
+		t.Errorf("negative stop reached docker: stops=%+v", stub.stops)
+	}
+
+	// restart omitted -> 10
+	res = call("restart_container", map[string]any{"container": "web"})
+	if res.IsError || len(stub.restarts) != 1 || stub.restarts[0].timeout == nil || *stub.restarts[0].timeout != 10 {
+		t.Errorf("restart: res=%+v restarts=%+v", res, stub.restarts)
+	}
+
+	// remove running without force -> IsError, untouched
+	res = call("remove_container", map[string]any{"container": "web"})
+	if !res.IsError {
+		t.Errorf("remove running no-force: IsError=false (%+v)", res)
+	}
+	if len(stub.removes) != 0 {
+		t.Errorf("remove running no-force reached docker: %+v", stub.removes)
+	}
+
+	// remove running with force -> stop 10s then remove Force:false RemoveVolumes:false
+	stopsBefore := len(stub.stops)
+	res = call("remove_container", map[string]any{"container": "web", "force": true})
+	if res.IsError {
+		t.Fatalf("remove force IsError: %+v", res)
+	}
+	if len(stub.stops) != stopsBefore+1 || stub.stops[len(stub.stops)-1].timeout == nil || *stub.stops[len(stub.stops)-1].timeout != 10 {
+		t.Errorf("force remove stops=%+v, want preceding 10s stop", stub.stops)
+	}
+	if len(stub.removes) != 1 || stub.removes[0].opts.Force || stub.removes[0].opts.RemoveVolumes {
+		t.Errorf("removes=%+v, want Force:false RemoveVolumes:false", stub.removes)
+	}
+	b, _ = json.Marshal(res.StructuredContent)
+	if !strings.Contains(string(b), `"removed"`) {
+		t.Errorf("remove structured = %s, want status removed", b)
 	}
 }
 
