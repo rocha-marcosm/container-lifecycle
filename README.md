@@ -2,12 +2,115 @@
 
 MCP server that exposes container lifecycle actions — start, stop, restart, remove, and update — to code agents.
 
-> Bootstrapping: the server implementation and tool interface are not yet available.
+A multi-arch (`linux/amd64`, `linux/arm64`) Go 1.25 MCP server, single static binary (`CGO_ENABLED=0`) on `gcr.io/distroless/static-debian12`, running on a Docker host with `/var/run/docker.sock` mounted. Stateless Streamable HTTP at `/mcp` plus `/healthz`, exactly seven tools for trusted LAN agents.
+
+## ⚠️ Trust model — read this first
+
+**`docker.sock` access is root-equivalent on the host.** Anyone who can call this server's mutating tools can start, stop, remove, and recreate containers (including pulling arbitrary images). This server is a **guardrailed tool surface for trusted LAN agents, not a security boundary**:
+
+- Run it only on a private/trusted network.
+- The deny list and bearer token are guardrails against accidents (and a compromised agent acting carelessly), not a sandbox. A token is **required** whenever the server binds a non-loopback address — which includes every container deployment, since the in-container bind is `:8080` even when the host port is published on loopback only. Startup refuses otherwise; token-free operation is only possible on a loopback bind (e.g. `LISTEN_ADDR=127.0.0.1:8080 go run ./cmd/container-lifecycle`).
+- Never expose `/mcp` to the internet.
+
+## Quick start
+
+### docker run
+
+```bash
+docker run -d --name container-lifecycle \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -p 127.0.0.1:8080:8080 \
+  -e AUTH_TOKEN="$(openssl rand -hex 32)" \
+  ghcr.io/rocha-marcosm/container-lifecycle:latest
+```
+
+The image runs as **root by default** so `/var/run/docker.sock` works out of the box without host-specific group configuration. If you prefer a non-root setup, add `--group-add <docker-gid>` (see `getent group docker` on the host) and run with an explicit matching user; this is optional.
+
+### compose.yaml
+
+```yaml
+services:
+  container-lifecycle:
+    image: ghcr.io/rocha-marcosm/container-lifecycle:latest
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      AUTH_TOKEN: "${AUTH_TOKEN:?set AUTH_TOKEN in .env — generate: openssl rand -hex 32}"
+      DENY_LIST: ""             # optional comma-separated names/IDs to protect
+    restart: unless-stopped
+```
+
+Endpoints:
+
+- `POST /mcp` — Streamable HTTP MCP endpoint (stateless)
+- `GET /healthz` — process liveness, always `200 OK` (never pings Docker)
+
+## Configuration
+
+All configuration is via environment variables (6 total):
+
+| Variable | Default | Description |
+|---|---|---|
+| `LISTEN_ADDR` | `:8080` | Listen address, e.g. `127.0.0.1:8080` or `:8080` |
+| `AUTH_TOKEN` | *(unset)* | Bearer token for `/mcp`. **Required** whenever `LISTEN_ADDR` is not loopback (including the default `:8080` inside Docker): startup refuses without it. Whitespace-only values fail startup. The token is never logged. Token-free operation is only allowed on loopback binds. |
+| `DENY_LIST` | *(unset)* | Comma-separated container names or IDs (full or ≥12-char prefix) that mutating tools must refuse. Evaluated on every call, so recreated containers with a denied name stay blocked. |
+| `SELF_CONTAINER_ID` | *(auto-detected)* | Explicit override for self-detection. Auto-detection uses the container hostname; if neither resolves, self-protection is inactive (startup `WARN`). An explicit value that cannot be inspected fails startup. |
+| `ALLOWED_ORIGINS` | *(unset)* | Comma-separated trusted `Origin` values (exact, scheme required, e.g. `https://example.com`). |
+| `DOCKER_HOST` | `unix:///var/run/docker.sock` | Standard Docker SDK env var. |
+
+The server's own container is deny-listed by default (self-protection): mutating calls against it — by name, short ID, or full ID — are refused.
+
+Hardcoded in v1 (not configurable): MCP path `/mcp`, liveness path `/healthz`, default stop timeout `10s`, update stability window `10s`, update healthcheck timeout `120s`.
+
+## Tools (exactly seven)
+
+Every tool call emits a structured JSON audit record (`tool`, `target`, `resolved_id`, `outcome`, `duration_ms`). Mutating tools additionally check the deny list and an in-flight lock.
+
+| Tool | Inputs | Behavior |
+|---|---|---|
+| `list_containers` | `include_stopped` (bool, default `true`) | Lists containers: short ID, name, image, state, status, health (parsed from Docker's status string), ports, created, `denied` flag. |
+| `get_container` | `container` (ID or name) | Inspects one container. Returns `env_keys` — environment variable **names only, never values**. (v1 limitation: `Cmd`/`Entrypoint`/`Labels`/`Healthcheck.Test` are not returned.) |
+| `start_container` | `container` | Starts the container → `{status: "started", id, name}` |
+| `stop_container` | `container`, `timeout_seconds` (optional; omitted → 10, `0` allowed, negative rejected) | → `{status: "stopped", ...}` |
+| `restart_container` | `container`, `timeout_seconds` (optional, same rules) | → `{status: "restarted", ...}` |
+| `remove_container` | `container`, `force` (bool, default `false`) | Refuses running containers without `force=true`. With force: stop (10s) then remove, **volumes always left untouched** → `{status: "removed", ...}` |
+| `update_container` | `container`, `force` (bool, default `false`) | Synchronous pull → stop/rename backup → recreate preserving config, bind mounts, anonymous volumes and networks → 10s stability + healthcheck → `{status: "updated" \| "already_up_to_date" \| "rolled_back" \| "rollback_failed", id, name, previous_image_id, new_image_id, reason?}`. On failure the backup is renamed back and restarted (`rolled_back`); if that restart fails, `rollback_failed` leaves the backup container intact under its backup name. |
+
+Tool failures (deny-list rejection, busy container, running container without `force`, invalid arguments, Docker API errors) return MCP tool errors (`IsError: true`) with an actionable message.
+
+HTTP hardening on `/mcp`: cross-origin protection (browser requests with untrusted `Origin` get `403`; non-browser clients without `Origin` are allowed), constant-time bearer auth (required on non-loopback binds; `401` + `WWW-Authenticate: Bearer`).
+
+### ⚠️ `update_container` vs. compose files
+
+`update_container` changes the **running** container only. It never modifies `docker-compose.yml` / `compose.yaml` on disk — a subsequent `docker compose up` will revert the container to the version declared in the compose file. This is intentional (see Non-goals).
+
+## Local development
+
+```bash
+go build -o container-lifecycle ./cmd/container-lifecycle
+go vet ./...
+CGO_ENABLED=1 go test -race ./...   # race detector needs CGO; the shipped binary is CGO_ENABLED=0
+docker buildx build --platform linux/amd64,linux/arm64 .
+```
+
+Run locally against the host socket (loopback bind):
+
+```bash
+LISTEN_ADDR=127.0.0.1:8080 go run ./cmd/container-lifecycle
+```
+
+Liveness probe (also the image `HEALTHCHECK`):
+
+```bash
+./container-lifecycle -healthcheck   # exits 0/1 against LISTEN_ADDR /healthz
+```
+
+## Non-goals
+
+Logs/stats/`exec`/file tools; image/volume/network management; modifying compose files on disk; scheduled updates, webhooks, SSE progress, rollback-history DB, orphan-backup scanners, multi-host/Swarm.
 
 ## Background
 
-Created from [discussion #13](https://github.com/rocha-marcosm/projects/discussions/13) in `rocha-marcosm/projects`.
-
-## Development
-
-Setup and usage instructions will be added as the project takes shape.
+Created from [discussion #13](https://github.com/rocha-marcosm/projects/discussions/13) in `rocha-marcosm/projects`. Design: [`docs/designs/container-lifecycle.md`](docs/designs/container-lifecycle.md).
