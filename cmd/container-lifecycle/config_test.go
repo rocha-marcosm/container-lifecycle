@@ -124,3 +124,30 @@ func TestHealthcheckURL(t *testing.T) {
 		t.Error("healthcheckURL(noport): want error")
 	}
 }
+
+func TestValidateBind(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  Config
+		ok   bool
+	}{
+		{"wildcard no token", Config{ListenAddr: ":8080"}, false},
+		{"0.0.0.0 no token", Config{ListenAddr: "0.0.0.0:8080"}, false},
+		{"lan ip no token", Config{ListenAddr: "192.168.1.5:8080"}, false},
+		{"hostname no token", Config{ListenAddr: "docker-host.lan:8080"}, false},
+		{"loopback ip no token", Config{ListenAddr: "127.0.0.1:8080"}, true},
+		{"localhost no token", Config{ListenAddr: "localhost:8080"}, true},
+		{"ipv6 loopback no token", Config{ListenAddr: "[::1]:8080"}, true},
+		{"wildcard with token", Config{ListenAddr: ":8080", AuthToken: "secret"}, true},
+		{"lan ip with token", Config{ListenAddr: "192.168.1.5:8080", AuthToken: "secret"}, true},
+	}
+	for _, tc := range cases {
+		err := tc.cfg.validateBind()
+		if tc.ok && err != nil {
+			t.Errorf("%s: validateBind() = %v, want ok", tc.name, err)
+		}
+		if !tc.ok && (err == nil || !strings.Contains(err.Error(), "AUTH_TOKEN")) {
+			t.Errorf("%s: validateBind() = %v, want AUTH_TOKEN error", tc.name, err)
+		}
+	}
+}
