@@ -68,9 +68,19 @@ func (c Config) LogValue() slog.Value {
 	)
 }
 
+// validateBind fails closed: a non-loopback bind without AUTH_TOKEN
+// would expose /mcp (root-equivalent via docker.sock) to any peer that
+// can reach the port. Loopback binds may run token-free.
+func (c Config) validateBind() error {
+	if c.AuthToken == "" && !isLoopbackAddr(c.ListenAddr) {
+		return fmt.Errorf("AUTH_TOKEN is required when LISTEN_ADDR %q is not loopback; refusing to start", c.ListenAddr)
+	}
+	return nil
+}
+
 // isLoopbackAddr reports whether addr binds loopback only. Wildcards and
 // unparseable inputs count as non-loopback (the safe assumption for the
-// unauthenticated-bind warning).
+// fail-closed bind check).
 func isLoopbackAddr(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {

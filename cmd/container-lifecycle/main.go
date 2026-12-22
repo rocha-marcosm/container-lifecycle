@@ -31,11 +31,13 @@ func run() int {
 		return runHealthcheck(cfg.ListenAddr)
 	}
 
+	if err := cfg.validateBind(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	logger.Info("starting", slog.Any("config", cfg))
-	if cfg.AuthToken == "" && !isLoopbackAddr(cfg.ListenAddr) {
-		logger.Warn("AUTH_TOKEN unset on non-loopback bind; /mcp is unauthenticated", "listen_addr", cfg.ListenAddr)
-	}
 
 	docker, closeDocker, err := lifecycle.NewDockerClient()
 	if err != nil {

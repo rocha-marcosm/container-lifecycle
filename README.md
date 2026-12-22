@@ -9,7 +9,7 @@ A multi-arch (`linux/amd64`, `linux/arm64`) Go 1.25 MCP server, single static bi
 **`docker.sock` access is root-equivalent on the host.** Anyone who can call this server's mutating tools can start, stop, remove, and recreate containers (including pulling arbitrary images). This server is a **guardrailed tool surface for trusted LAN agents, not a security boundary**:
 
 - Run it only on a private/trusted network.
-- The deny list and optional bearer token are guardrails against accidents (and a compromised agent acting carelessly), not a sandbox.
+- The deny list and bearer token are guardrails against accidents (and a compromised agent acting carelessly), not a sandbox. A token is **required** whenever the server binds a non-loopback address — which includes every container deployment, since the in-container bind is `:8080` even when the host port is published on loopback only. Startup refuses otherwise; token-free operation is only possible on a loopback bind (e.g. `LISTEN_ADDR=127.0.0.1:8080 go run ./cmd/container-lifecycle`).
 - Never expose `/mcp` to the internet.
 
 ## Quick start
@@ -20,6 +20,7 @@ A multi-arch (`linux/amd64`, `linux/arm64`) Go 1.25 MCP server, single static bi
 docker run -d --name container-lifecycle \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -p 127.0.0.1:8080:8080 \
+  -e AUTH_TOKEN="$(openssl rand -hex 32)" \
   ghcr.io/rocha-marcosm/container-lifecycle:latest
 ```
 
@@ -36,7 +37,7 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     environment:
-      AUTH_TOKEN: ""            # optional; see below
+      AUTH_TOKEN: "${AUTH_TOKEN:?set AUTH_TOKEN in .env — generate: openssl rand -hex 32}"
       DENY_LIST: ""             # optional comma-separated names/IDs to protect
     restart: unless-stopped
 ```
@@ -53,7 +54,7 @@ All configuration is via environment variables (6 total):
 | Variable | Default | Description |
 |---|---|---|
 | `LISTEN_ADDR` | `:8080` | Listen address, e.g. `127.0.0.1:8080` or `:8080` |
-| `AUTH_TOKEN` | *(unset)* | Optional bearer token for `/mcp`. Whitespace-only values fail startup. The token is never logged. When unset on a non-loopback bind, a startup `WARN` is logged. |
+| `AUTH_TOKEN` | *(unset)* | Bearer token for `/mcp`. **Required** whenever `LISTEN_ADDR` is not loopback (including the default `:8080` inside Docker): startup refuses without it. Whitespace-only values fail startup. The token is never logged. Token-free operation is only allowed on loopback binds. |
 | `DENY_LIST` | *(unset)* | Comma-separated container names or IDs (full or ≥12-char prefix) that mutating tools must refuse. Evaluated on every call, so recreated containers with a denied name stay blocked. |
 | `SELF_CONTAINER_ID` | *(auto-detected)* | Explicit override for self-detection. Auto-detection uses the container hostname; if neither resolves, self-protection is inactive (startup `WARN`). An explicit value that cannot be inspected fails startup. |
 | `ALLOWED_ORIGINS` | *(unset)* | Comma-separated trusted `Origin` values (exact, scheme required, e.g. `https://example.com`). |
