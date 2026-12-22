@@ -19,7 +19,7 @@ A multi-arch (`linux/amd64`, `linux/arm64`) Go 1.25 MCP server, single static bi
 ```bash
 docker run -d --name container-lifecycle \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   ghcr.io/rocha-marcosm/container-lifecycle:latest
 ```
 
@@ -34,7 +34,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       AUTH_TOKEN: ""            # optional; see below
       DENY_LIST: ""             # optional comma-separated names/IDs to protect

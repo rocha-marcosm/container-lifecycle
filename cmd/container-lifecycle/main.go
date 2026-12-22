@@ -101,10 +101,15 @@ func run() int {
 		}
 		cancel()
 		drainCtx, drainCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if !svc.DrainDetached(drainCtx) {
-			logger.Warn("detached update still running")
-		}
+		drained := svc.DrainDetached(drainCtx)
 		drainCancel()
+		if !drained {
+			// A swap may be abandoned mid-flight (backup-renamed state
+			// left for manual recovery); signal failure to supervisors
+			// instead of exiting 0.
+			logger.Error("detached update still running after shutdown timeout; exiting non-zero")
+			return 1
+		}
 		return 0
 	}
 }

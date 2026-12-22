@@ -68,6 +68,10 @@ type updFake struct {
 	pullHook    func()
 	removedIDs  map[string]bool
 	runningByID map[string]bool
+
+	newHealthCfg    bool // inspect(new container) reports an image healthcheck
+	flakeNewInspect int  // fail this many inspects of the new container
+	removeOldErr    error
 }
 
 func newUpdFake(ins container.InspectResponse) *updFake {
@@ -87,7 +91,16 @@ func (f *updFake) ContainerInspect(_ context.Context, target string, _ moby.Cont
 	defer f.mu.Unlock()
 	// New container?
 	if f.created && (target == f.newID || target == f.newName || target == f.newID[:12]) {
+		if f.flakeNewInspect > 0 {
+			f.flakeNewInspect--
+			return moby.ContainerInspectResult{}, errors.New("transient inspect failure")
+		}
 		ins := f.insOld
+		if f.newHealthCfg {
+			cfgCopy := *ins.Config
+			cfgCopy.Healthcheck = &container.HealthConfig{Test: []string{"CMD", "true"}}
+			ins.Config = &cfgCopy
+		}
 		ins.ID = f.newID
 		ins.Name = "/" + f.newName
 		ins.Image = f.imgID
@@ -179,6 +192,9 @@ func (f *updFake) ContainerRestart(context.Context, string, moby.ContainerRestar
 func (f *updFake) ContainerRemove(_ context.Context, id string, o moby.ContainerRemoveOptions) (moby.ContainerRemoveResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if id == f.oldID && f.removeOldErr != nil {
+		return moby.ContainerRemoveResult{}, f.removeOldErr
+	}
 	f.sequence = append(f.sequence, "remove:"+id[:min(12, len(id))])
 	f.removes = append(f.removes, removeCall{id: id, opts: o})
 	f.removedIDs[id] = true
