@@ -83,13 +83,16 @@ func (s *Service) isDenied(id, name string) bool {
 	return s.matcher.Denied(id, name)
 }
 
+func (s *Service) log() *slog.Logger {
+	if s.logger == nil {
+		return slog.Default()
+	}
+	return s.logger
+}
+
 // audit outcomes: "ok", "denied", "busy", "error".
 func (s *Service) audit(start time.Time, tool, target, resolvedID, outcome string) {
-	logger := s.logger
-	if logger == nil {
-		logger = slog.Default()
-	}
-	logger.Info("audit",
+	s.log().Info("audit",
 		"tool", tool,
 		"target", strings.TrimSpace(target),
 		"resolved_id", resolvedID,
@@ -285,18 +288,18 @@ type resolvedTarget struct {
 	autoRemove bool
 }
 
-func (s *Service) resolve(ctx context.Context, target string) (resolvedTarget, error) {
+func (s *Service) resolveInspect(ctx context.Context, target string) (container.InspectResponse, resolvedTarget, error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
-		return resolvedTarget{}, fmt.Errorf("container is required")
+		return container.InspectResponse{}, resolvedTarget{}, fmt.Errorf("container is required")
 	}
 	res, err := s.docker.ContainerInspect(ctx, target, moby.ContainerInspectOptions{})
 	if err != nil {
-		return resolvedTarget{}, fmt.Errorf("inspect container %q: %w", target, err)
+		return container.InspectResponse{}, resolvedTarget{}, fmt.Errorf("inspect container %q: %w", target, err)
 	}
 	ins := res.Container
 	if ins.ID == "" {
-		return resolvedTarget{}, fmt.Errorf("inspect container %q: empty container ID", target)
+		return container.InspectResponse{}, resolvedTarget{}, fmt.Errorf("inspect container %q: empty container ID", target)
 	}
 	r := resolvedTarget{id: ins.ID, name: strings.TrimPrefix(ins.Name, "/")}
 	if ins.State != nil {
@@ -305,24 +308,51 @@ func (s *Service) resolve(ctx context.Context, target string) (resolvedTarget, e
 	if ins.HostConfig != nil {
 		r.autoRemove = ins.HostConfig.AutoRemove
 	}
-	return r, nil
+	return ins, r, nil
 }
 
-// prepareMutation resolves, deny-checks, and locks. On error the returned
-// outcome is the audit outcome to record ("denied", "busy", or "error").
-func (s *Service) prepareMutation(ctx context.Context, target string) (resolvedTarget, func(), string, error) {
-	r, err := s.resolve(ctx, target)
+// prepareMutationInspect resolves the full inspect response, deny-checks, and
+// locks. On error the returned outcome is the audit outcome to record
+// ("denied", "busy", or "error").
+func (s *Service) prepareMutationInspect(ctx context.Context, target string) (container.InspectResponse, resolvedTarget, func(), string, error) {
+	ins, r, err := s.resolveInspect(ctx, target)
 	if err != nil {
-		return r, nil, "error", err
+		return container.InspectResponse{}, r, nil, "error", err
 	}
 	if s.matcher.Denied(r.id, r.name) {
-		return r, nil, "denied", fmt.Errorf("%w: %s", ErrContainerDenied, r.name)
+		return container.InspectResponse{}, r, nil, "denied", fmt.Errorf("%w: %s", ErrContainerDenied, r.name)
 	}
 	unlock, err := s.locks.TryLock(r.id, normalizeName(r.name))
 	if err != nil {
-		return r, nil, "busy", err
+		return container.InspectResponse{}, r, nil, "busy", err
 	}
-	return r, unlock, "", nil
+	return ins, r, unlock, "", nil
+}
+
+// runMutation wraps a mutating lifecycle tool with audit logging, resolve,
+// deny-list enforcement, and in-flight locking.
+func (s *Service) runMutation(ctx context.Context, tool, target string, fn func(resolvedTarget) (MutationResult, error)) (MutationResult, error) {
+	start := time.Now()
+	outcome := "error"
+	var resolvedID string
+	defer func() { s.audit(start, tool, target, resolvedID, outcome) }()
+
+	_, r, unlock, oc, err := s.prepareMutationInspect(ctx, target)
+	resolvedID = r.id
+	if oc != "" {
+		outcome = oc
+	}
+	if err != nil {
+		return MutationResult{}, err
+	}
+	defer unlock()
+
+	result, err := fn(r)
+	if err != nil {
+		return MutationResult{}, err
+	}
+	outcome = "ok"
+	return result, nil
 }
 
 // stopTimeoutSeconds validates the optional timeout: nil → 10, 0 allowed,
@@ -337,120 +367,63 @@ func stopTimeoutSeconds(timeoutSeconds *int) (int, error) {
 	return *timeoutSeconds, nil
 }
 
-func (s *Service) StartContainer(ctx context.Context, target string) (result MutationResult, err error) {
-	start := time.Now()
-	outcome := "error"
-	var resolvedID string
-	defer func() { s.audit(start, "start_container", target, resolvedID, outcome) }()
-
-	r, unlock, oc, err := s.prepareMutation(ctx, target)
-	resolvedID = r.id
-	if oc != "" {
-		outcome = oc
-	}
-	if err != nil {
-		return MutationResult{}, err
-	}
-	defer unlock()
-
-	if _, err := s.docker.ContainerStart(ctx, r.id, moby.ContainerStartOptions{}); err != nil {
-		return MutationResult{}, fmt.Errorf("start container %q: %w", target, err)
-	}
-	outcome = "ok"
-	return MutationResult{Status: "started", ID: r.id, Name: r.name}, nil
-}
-
-func (s *Service) StopContainer(ctx context.Context, target string, timeoutSeconds *int) (result MutationResult, err error) {
-	start := time.Now()
-	outcome := "error"
-	var resolvedID string
-	defer func() { s.audit(start, "stop_container", target, resolvedID, outcome) }()
-
-	r, unlock, oc, err := s.prepareMutation(ctx, target)
-	resolvedID = r.id
-	if oc != "" {
-		outcome = oc
-	}
-	if err != nil {
-		return MutationResult{}, err
-	}
-	defer unlock()
-
-	secs, err := stopTimeoutSeconds(timeoutSeconds)
-	if err != nil {
-		return MutationResult{}, err
-	}
-	if _, err := s.docker.ContainerStop(ctx, r.id, moby.ContainerStopOptions{Timeout: &secs}); err != nil {
-		return MutationResult{}, fmt.Errorf("stop container %q: %w", target, err)
-	}
-	outcome = "ok"
-	return MutationResult{Status: "stopped", ID: r.id, Name: r.name}, nil
-}
-
-func (s *Service) RestartContainer(ctx context.Context, target string, timeoutSeconds *int) (result MutationResult, err error) {
-	start := time.Now()
-	outcome := "error"
-	var resolvedID string
-	defer func() { s.audit(start, "restart_container", target, resolvedID, outcome) }()
-
-	r, unlock, oc, err := s.prepareMutation(ctx, target)
-	resolvedID = r.id
-	if oc != "" {
-		outcome = oc
-	}
-	if err != nil {
-		return MutationResult{}, err
-	}
-	defer unlock()
-
-	secs, err := stopTimeoutSeconds(timeoutSeconds)
-	if err != nil {
-		return MutationResult{}, err
-	}
-	if _, err := s.docker.ContainerRestart(ctx, r.id, moby.ContainerRestartOptions{Timeout: &secs}); err != nil {
-		return MutationResult{}, fmt.Errorf("restart container %q: %w", target, err)
-	}
-	outcome = "ok"
-	return MutationResult{Status: "restarted", ID: r.id, Name: r.name}, nil
-}
-
-func (s *Service) RemoveContainer(ctx context.Context, target string, force bool) (result MutationResult, err error) {
-	start := time.Now()
-	outcome := "error"
-	var resolvedID string
-	defer func() { s.audit(start, "remove_container", target, resolvedID, outcome) }()
-
-	r, unlock, oc, err := s.prepareMutation(ctx, target)
-	resolvedID = r.id
-	if oc != "" {
-		outcome = oc
-	}
-	if err != nil {
-		return MutationResult{}, err
-	}
-	defer unlock()
-
-	if r.running && !force {
-		return MutationResult{}, fmt.Errorf("container %q is running; pass force=true to stop and remove it", r.name)
-	}
-	if r.running {
-		secs := 10
-		if _, err := s.docker.ContainerStop(ctx, r.id, moby.ContainerStopOptions{Timeout: &secs}); err != nil {
-			return MutationResult{}, fmt.Errorf("stop container %q before remove: %w", target, err)
+func (s *Service) StartContainer(ctx context.Context, target string) (MutationResult, error) {
+	return s.runMutation(ctx, "start_container", target, func(r resolvedTarget) (MutationResult, error) {
+		if _, err := s.docker.ContainerStart(ctx, r.id, moby.ContainerStartOptions{}); err != nil {
+			return MutationResult{}, fmt.Errorf("start container %q: %w", target, err)
 		}
-	}
-	if _, err := s.docker.ContainerRemove(ctx, r.id, moby.ContainerRemoveOptions{Force: false, RemoveVolumes: false}); err != nil {
-		// AutoRemove containers are deleted by the daemon on stop; a
-		// subsequent remove then reports "no such container" although
-		// the desired end state (gone) is already reached.
-		if r.autoRemove && r.running {
-			if _, ierr := s.docker.ContainerInspect(ctx, r.id, moby.ContainerInspectOptions{}); ierr != nil {
-				outcome = "ok"
-				return MutationResult{Status: "removed", ID: r.id, Name: r.name}, nil
+		return MutationResult{Status: "started", ID: r.id, Name: r.name}, nil
+	})
+}
+
+func (s *Service) StopContainer(ctx context.Context, target string, timeoutSeconds *int) (MutationResult, error) {
+	return s.runMutation(ctx, "stop_container", target, func(r resolvedTarget) (MutationResult, error) {
+		secs, err := stopTimeoutSeconds(timeoutSeconds)
+		if err != nil {
+			return MutationResult{}, err
+		}
+		if _, err := s.docker.ContainerStop(ctx, r.id, moby.ContainerStopOptions{Timeout: &secs}); err != nil {
+			return MutationResult{}, fmt.Errorf("stop container %q: %w", target, err)
+		}
+		return MutationResult{Status: "stopped", ID: r.id, Name: r.name}, nil
+	})
+}
+
+func (s *Service) RestartContainer(ctx context.Context, target string, timeoutSeconds *int) (MutationResult, error) {
+	return s.runMutation(ctx, "restart_container", target, func(r resolvedTarget) (MutationResult, error) {
+		secs, err := stopTimeoutSeconds(timeoutSeconds)
+		if err != nil {
+			return MutationResult{}, err
+		}
+		if _, err := s.docker.ContainerRestart(ctx, r.id, moby.ContainerRestartOptions{Timeout: &secs}); err != nil {
+			return MutationResult{}, fmt.Errorf("restart container %q: %w", target, err)
+		}
+		return MutationResult{Status: "restarted", ID: r.id, Name: r.name}, nil
+	})
+}
+
+func (s *Service) RemoveContainer(ctx context.Context, target string, force bool) (MutationResult, error) {
+	return s.runMutation(ctx, "remove_container", target, func(r resolvedTarget) (MutationResult, error) {
+		if r.running && !force {
+			return MutationResult{}, fmt.Errorf("container %q is running; pass force=true to stop and remove it", r.name)
+		}
+		if r.running {
+			secs := 10
+			if _, err := s.docker.ContainerStop(ctx, r.id, moby.ContainerStopOptions{Timeout: &secs}); err != nil {
+				return MutationResult{}, fmt.Errorf("stop container %q before remove: %w", target, err)
 			}
 		}
-		return MutationResult{}, fmt.Errorf("remove container %q: %w", target, err)
-	}
-	outcome = "ok"
-	return MutationResult{Status: "removed", ID: r.id, Name: r.name}, nil
+		if _, err := s.docker.ContainerRemove(ctx, r.id, moby.ContainerRemoveOptions{Force: false, RemoveVolumes: false}); err != nil {
+			// AutoRemove containers are deleted by the daemon on stop; a
+			// subsequent remove then reports "no such container" although
+			// the desired end state (gone) is already reached.
+			if r.autoRemove && r.running {
+				if _, ierr := s.docker.ContainerInspect(ctx, r.id, moby.ContainerInspectOptions{}); ierr != nil {
+					return MutationResult{Status: "removed", ID: r.id, Name: r.name}, nil
+				}
+			}
+			return MutationResult{}, fmt.Errorf("remove container %q: %w", target, err)
+		}
+		return MutationResult{Status: "removed", ID: r.id, Name: r.name}, nil
+	})
 }

@@ -3,7 +3,6 @@ package lifecycle
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -88,15 +87,14 @@ func freshEndpoint(old *network.EndpointSettings, short string) *network.Endpoin
 }
 
 // bindTargets reports whether bind string b ("src:dest[:opts]") mounts at
-// dest. Matches on ":"+dest followed by end or ":" so a source path that
-// itself contains colons cannot confuse the parse.
+// dest. Parses from the right because host source paths may contain colons
+// while mount options never start with "/".
 func bindTargets(b, dest string) bool {
-	idx := strings.Index(b, ":"+dest)
-	if idx < 0 {
-		return false
+	s := b
+	if i := strings.LastIndex(s, ":"); i >= 0 && !strings.HasPrefix(s[i+1:], "/") {
+		s = s[:i]
 	}
-	rest := b[idx+1+len(dest):]
-	return rest == "" || strings.HasPrefix(rest, ":")
+	return strings.HasSuffix(s, ":"+dest)
 }
 
 // buildCreateOptions builds ContainerCreateOptions from an inspect response.
@@ -233,11 +231,15 @@ func secondaryNetworks(ins container.InspectResponse, opts moby.ContainerCreateO
 
 // logPhase emits a structured Info log for one update phase.
 func (s *Service) logPhase(phase, name, id string) {
-	logger := s.logger
-	if logger == nil {
-		logger = slog.Default()
-	}
-	logger.Info("update_container phase", "component", "update_container", "phase", phase, "container", name, "container_id", id)
+	s.log().Info("update_container phase", "component", "update_container", "phase", phase, "container", name, "container_id", id)
+}
+
+// bestEffortStart restarts the original container with a fresh detached
+// context so an expired swap context cannot skip recovery before rename.
+func (s *Service) bestEffortStart(ctx context.Context, id string) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	_, _ = s.docker.ContainerStart(rctx, id, moby.ContainerStartOptions{})
 }
 
 func hasHealthcheck(ins container.InspectResponse) bool {
@@ -264,30 +266,16 @@ func (s *Service) UpdateContainer(ctx context.Context, target string, force bool
 	defer func() { s.audit(start, "update_container", target, resolvedID, outcome) }()
 
 	// Resolve full inspect (need config/mounts/networks), deny, lock.
-	target = strings.TrimSpace(target)
-	if target == "" {
-		return UpdateResult{}, fmt.Errorf("container is required")
+	ins, r, unlock, oc, err := s.prepareMutationInspect(ctx, target)
+	resolvedID = r.id
+	if oc != "" {
+		outcome = oc
 	}
-	res, err := s.docker.ContainerInspect(ctx, target, moby.ContainerInspectOptions{})
 	if err != nil {
-		return UpdateResult{}, fmt.Errorf("inspect container %q: %w", target, err)
-	}
-	ins := res.Container
-	if ins.ID == "" {
-		return UpdateResult{}, fmt.Errorf("inspect container %q: empty container ID", target)
-	}
-	resolvedID = ins.ID
-	name := strings.TrimPrefix(ins.Name, "/")
-	if s.matcher.Denied(ins.ID, name) {
-		outcome = "denied"
-		return UpdateResult{}, fmt.Errorf("%w: %s", ErrContainerDenied, name)
-	}
-	unlock, err := s.locks.TryLock(ins.ID, normalizeName(name))
-	if err != nil {
-		outcome = "busy"
 		return UpdateResult{}, err
 	}
 	defer unlock()
+	name := r.name
 
 	// Register with the shutdown tracker BEFORE any blocking Docker call
 	// (pull/inspect), so DrainDetached can never race wg.Add vs wg.Wait.
@@ -296,8 +284,7 @@ func (s *Service) UpdateContainer(ctx context.Context, target string, force bool
 	}
 	defer s.wg.Done()
 
-	running := ins.State != nil && (ins.State.Running || ins.State.Status == container.StateRunning)
-	if !running {
+	if !r.running {
 		return UpdateResult{}, fmt.Errorf("container %q is not running; update_container only updates running containers", name)
 	}
 
@@ -361,13 +348,13 @@ func (s *Service) swap(ctx context.Context, ins container.InspectResponse, name,
 	secs := 10
 	if _, err := s.docker.ContainerStop(ctx, ins.ID, moby.ContainerStopOptions{Timeout: &secs}); err != nil {
 		// Best-effort restart; old container still has original name.
-		_, _ = s.docker.ContainerStart(ctx, ins.ID, moby.ContainerStartOptions{})
+		s.bestEffortStart(ctx, ins.ID)
 		return UpdateResult{}, fmt.Errorf("stop container %q before update: %w", name, err)
 	}
 	s.logPhase("rename", name, ins.ID)
 	backupName := fmt.Sprintf("%s-backup-%d", name, time.Now().UnixNano())
 	if _, err := s.docker.ContainerRename(ctx, ins.ID, moby.ContainerRenameOptions{NewName: backupName}); err != nil {
-		_, _ = s.docker.ContainerStart(ctx, ins.ID, moby.ContainerStartOptions{})
+		s.bestEffortStart(ctx, ins.ID)
 		return UpdateResult{}, fmt.Errorf("rename container %q to backup: %w", name, err)
 	}
 	// Renamed: from here, failures roll back.
@@ -406,7 +393,7 @@ func (s *Service) swap(ctx context.Context, ins container.InspectResponse, name,
 	// Success: remove backup (best-effort; log ERROR if it fails but new is healthy).
 	result := UpdateResult{Status: "updated", ID: newID, Name: name, PreviousImageID: prevImageID, NewImageID: newImageID}
 	if _, err := s.docker.ContainerRemove(ctx, ins.ID, moby.ContainerRemoveOptions{Force: false, RemoveVolumes: false}); err != nil {
-		s.logger.Error("update_container: remove backup failed", "backup", backupName, "error", err)
+		s.log().Error("update_container: remove backup failed", "backup", backupName, "error", err)
 		result.Reason = fmt.Sprintf("backup container %s removal failed: %v", backupName, err)
 	}
 	return result, nil
@@ -554,16 +541,16 @@ func (s *Service) rollbackNew(ctx context.Context, ins container.InspectResponse
 	if newID != "" {
 		secs := 10
 		if _, err := s.docker.ContainerStop(rctx, newID, moby.ContainerStopOptions{Timeout: &secs}); err != nil {
-			s.logger.Error("update_container rollback: stop new container failed", "container", name, "new_id", newID, "error", err)
+			s.log().Error("update_container rollback: stop new container failed", "container", name, "new_id", newID, "error", err)
 			reason += "; rollback stop failed: " + err.Error()
 		}
 		if _, err := s.docker.ContainerRemove(rctx, newID, moby.ContainerRemoveOptions{Force: true, RemoveVolumes: false}); err != nil {
-			s.logger.Error("update_container rollback: remove new container failed", "container", name, "new_id", newID, "error", err)
+			s.log().Error("update_container rollback: remove new container failed", "container", name, "new_id", newID, "error", err)
 			reason += "; rollback remove failed: " + err.Error()
 		}
 	}
 	if _, err := s.docker.ContainerRename(rctx, ins.ID, moby.ContainerRenameOptions{NewName: name}); err != nil {
-		s.logger.Error("update_container rollback_failed: rename backup back failed", "backup", backupName, "error", err, "reason", reason)
+		s.log().Error("update_container rollback_failed: rename backup back failed", "backup", backupName, "error", err, "reason", reason)
 		return UpdateResult{Status: "rollback_failed", ID: ins.ID, Name: backupName, PreviousImageID: prevImageID, NewImageID: newImageID, Reason: reason + "; rollback rename failed: " + err.Error()}, nil
 	}
 	if _, err := s.docker.ContainerStart(rctx, ins.ID, moby.ContainerStartOptions{}); err != nil {
@@ -572,7 +559,7 @@ func (s *Service) rollbackNew(ctx context.Context, ins container.InspectResponse
 		if _, rerr := s.docker.ContainerRename(rctx, ins.ID, moby.ContainerRenameOptions{NewName: backupName}); rerr == nil {
 			curName = backupName
 		}
-		s.logger.Error("update_container rollback_failed: start backup failed", "backup", backupName, "error", err, "reason", reason)
+		s.log().Error("update_container rollback_failed: start backup failed", "backup", backupName, "error", err, "reason", reason)
 		return UpdateResult{Status: "rollback_failed", ID: ins.ID, Name: curName, PreviousImageID: prevImageID, NewImageID: newImageID, Reason: reason + "; rollback start failed: " + err.Error()}, nil
 	}
 	return UpdateResult{Status: "rolled_back", ID: ins.ID, Name: name, PreviousImageID: prevImageID, NewImageID: newImageID, Reason: reason}, nil

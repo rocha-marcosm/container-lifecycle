@@ -63,17 +63,7 @@ func detectByHostname(ctx context.Context, client DockerClient, hostname string)
 
 // isValidContainerID reports whether s is a 64-character hex container ID.
 func isValidContainerID(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for _, c := range s {
-		switch {
-		case c >= '0' && c <= '9', c >= 'a' && c <= 'f', c >= 'A' && c <= 'F':
-		default:
-			return false
-		}
-	}
-	return true
+	return len(s) == 64 && isHex(strings.ToLower(s))
 }
 
 // normalizeName trims whitespace, strips a leading "/", and lowercases.

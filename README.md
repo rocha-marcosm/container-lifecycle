@@ -80,7 +80,7 @@ Every tool call emits a structured JSON audit record (`tool`, `target`, `resolve
 
 Tool failures (deny-list rejection, busy container, running container without `force`, invalid arguments, Docker API errors) return MCP tool errors (`IsError: true`) with an actionable message.
 
-HTTP hardening on `/mcp`: cross-origin protection (browser requests with untrusted `Origin` get `403`; non-browser clients without `Origin` are allowed), optional constant-time bearer auth (`401` + `WWW-Authenticate: Bearer`).
+HTTP hardening on `/mcp`: cross-origin protection (browser requests with untrusted `Origin` get `403`; non-browser clients without `Origin` are allowed), constant-time bearer auth (required on non-loopback binds; `401` + `WWW-Authenticate: Bearer`).
 
 ### ⚠️ `update_container` vs. compose files
 
