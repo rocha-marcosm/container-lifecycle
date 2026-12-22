@@ -33,8 +33,12 @@ func WithUpdateTimings(stability, poll, healthTimeout time.Duration) Option {
 
 // DrainDetached blocks until in-flight detached updates finish or ctx
 // expires. Returns false on ctx expiry (still running). Used by main
-// graceful shutdown alongside http.Server.Shutdown.
+// graceful shutdown alongside http.Server.Shutdown. Closing registration
+// first makes concurrent beginUpdate calls refuse instead of racing Add/Wait.
 func (s *Service) DrainDetached(ctx context.Context) bool {
+	s.updMu.Lock()
+	s.updClosed = true
+	s.updMu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
@@ -83,12 +87,16 @@ func freshEndpoint(old *network.EndpointSettings, short string) *network.Endpoin
 	return ep
 }
 
-func bindDestination(b string) string {
-	parts := strings.Split(b, ":")
-	if len(parts) >= 2 {
-		return parts[1]
+// bindTargets reports whether bind string b ("src:dest[:opts]") mounts at
+// dest. Matches on ":"+dest followed by end or ":" so a source path that
+// itself contains colons cannot confuse the parse.
+func bindTargets(b, dest string) bool {
+	idx := strings.Index(b, ":"+dest)
+	if idx < 0 {
+		return false
 	}
-	return ""
+	rest := b[idx+1+len(dest):]
+	return rest == "" || strings.HasPrefix(rest, ":")
 }
 
 // buildCreateOptions builds ContainerCreateOptions from an inspect response.
@@ -147,9 +155,16 @@ func buildCreateOptions(ins container.InspectResponse, imageRef string) moby.Con
 			dests[mp.Destination] = true
 		}
 		// Dedup Binds against Mounts destinations (else 400 duplicate mount point).
-		filtered := hc.Binds[:0]
+		var filtered []string
 		for _, b := range hc.Binds {
-			if !dests[bindDestination(b)] {
+			dup := false
+			for d := range dests {
+				if bindTargets(b, d) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
 				filtered = append(filtered, b)
 			}
 		}
@@ -274,6 +289,18 @@ func (s *Service) UpdateContainer(ctx context.Context, target string, force bool
 	}
 	defer unlock()
 
+	// Register with the shutdown tracker BEFORE any blocking Docker call
+	// (pull/inspect), so DrainDetached can never race wg.Add vs wg.Wait.
+	if !s.beginUpdate() {
+		return UpdateResult{}, fmt.Errorf("server is shutting down; update refused")
+	}
+	defer s.wg.Done()
+
+	running := ins.State != nil && (ins.State.Running || ins.State.Status == container.StateRunning)
+	if !running {
+		return UpdateResult{}, fmt.Errorf("container %q is not running; update_container only updates running containers", name)
+	}
+
 	imageRef := ""
 	if ins.Config != nil {
 		imageRef = ins.Config.Image
@@ -303,9 +330,8 @@ func (s *Service) UpdateContainer(ctx context.Context, target string, force bool
 		return UpdateResult{Status: "already_up_to_date", ID: ins.ID, Name: name, PreviousImageID: prevImageID, NewImageID: newImageID}, nil
 	}
 
-	// Point of no return: detached ctx + WaitGroup.
-	s.wg.Add(1)
-	defer s.wg.Done()
+	// Point of no return: detached ctx (WaitGroup registration already
+	// done via beginUpdate before the pull, for shutdown safety).
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.detachedTimeout)
 	defer cancel()
 
@@ -317,6 +343,10 @@ func (s *Service) UpdateContainer(ctx context.Context, target string, force bool
 	switch result.Status {
 	case "updated", "already_up_to_date":
 		outcome = "ok"
+	case "rolled_back":
+		outcome = "rolled_back"
+	case "rollback_failed":
+		outcome = "rollback_failed"
 	default:
 		outcome = "error"
 	}
@@ -374,17 +404,39 @@ func (s *Service) swap(ctx context.Context, ins container.InspectResponse, name,
 
 	s.logPhase("remove_backup", name, newID)
 	// Success: remove backup (best-effort; log ERROR if it fails but new is healthy).
+	result := UpdateResult{Status: "updated", ID: newID, Name: name, PreviousImageID: prevImageID, NewImageID: newImageID}
 	if _, err := s.docker.ContainerRemove(ctx, ins.ID, moby.ContainerRemoveOptions{Force: false, RemoveVolumes: false}); err != nil {
 		s.logger.Error("update_container: remove backup failed", "backup", backupName, "error", err)
+		result.Reason = fmt.Sprintf("backup container %s removal failed: %v", backupName, err)
 	}
-	return UpdateResult{Status: "updated", ID: newID, Name: name, PreviousImageID: prevImageID, NewImageID: newImageID}, nil
+	return result, nil
+}
+
+// inspectStateRetry tolerates transient Docker API errors during
+// verification (3 attempts, one poll apart) instead of rolling back a
+// healthy replacement on a single daemon hiccup.
+func (s *Service) inspectStateRetry(ctx context.Context, id string) (liveState, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		st, err := s.inspectState(ctx, id)
+		if err == nil {
+			return st, nil
+		}
+		lastErr = err
+		if attempt < 2 {
+			if serr := sleepCtx(ctx, s.healthPoll); serr != nil {
+				return liveState{}, serr
+			}
+		}
+	}
+	return liveState{}, lastErr
 }
 
 func (s *Service) verify(ctx context.Context, newID string, orig container.InspectResponse) error {
 	// Stability window: fail fast if container exits/OOM.
 	deadline := time.Now().Add(s.stabilityWindow)
 	for time.Now().Before(deadline) {
-		ins, err := s.inspectState(ctx, newID)
+		ins, err := s.inspectStateRetry(ctx, newID)
 		if err != nil {
 			return fmt.Errorf("inspect new container during stability: %w", err)
 		}
@@ -398,19 +450,22 @@ func (s *Service) verify(ctx context.Context, newID string, orig container.Inspe
 	// Final inspect: the last sleep may have carried us past the deadline
 	// without re-inspecting — a container that exited during that final
 	// interval must still fail verification.
-	final, err := s.inspectState(ctx, newID)
+	final, err := s.inspectStateRetry(ctx, newID)
 	if err != nil {
 		return fmt.Errorf("inspect new container after stability window: %w", err)
 	}
 	if final.exited || final.oom {
 		return fmt.Errorf("new container exited during stability window (exit=%d oom=%v)", final.exitCode, final.oom)
 	}
-	if !hasHealthcheck(orig) {
+	// Healthcheck gate: the ORIGINAL container's config, or the new
+	// image's healthcheck merged into the replacement's config (a new
+	// image may add a HEALTHCHECK the old one lacked).
+	if !hasHealthcheck(orig) && !final.hasHealthCfg {
 		return nil
 	}
 	hdeadline := time.Now().Add(s.healthTimeout)
 	for {
-		ins, err := s.inspectState(ctx, newID)
+		ins, err := s.inspectStateRetry(ctx, newID)
 		if err != nil {
 			return fmt.Errorf("inspect new container during healthcheck: %w", err)
 		}
@@ -435,10 +490,11 @@ func (s *Service) verify(ctx context.Context, newID string, orig container.Inspe
 }
 
 type liveState struct {
-	exited   bool
-	oom      bool
-	exitCode int
-	health   string
+	exited       bool
+	oom          bool
+	exitCode     int
+	health       string
+	hasHealthCfg bool // container's merged Config carries a healthcheck
 }
 
 func (s *Service) inspectState(ctx context.Context, id string) (liveState, error) {
@@ -448,6 +504,7 @@ func (s *Service) inspectState(ctx context.Context, id string) (liveState, error
 	}
 	ins := res.Container
 	var st liveState
+	st.hasHealthCfg = hasHealthcheck(ins)
 	if ins.State != nil {
 		st.oom = ins.State.OOMKilled
 		st.exitCode = ins.State.ExitCode

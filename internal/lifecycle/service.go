@@ -24,10 +24,26 @@ type Service struct {
 
 	// update state (ticket #4)
 	wg              sync.WaitGroup
+	updMu           sync.Mutex
+	updClosed       bool // set by DrainDetached; beginUpdate refuses after
 	stabilityWindow time.Duration
 	healthPoll      time.Duration
 	healthTimeout   time.Duration
 	detachedTimeout time.Duration
+}
+
+// beginUpdate registers a detached update with the shutdown tracker.
+// Called before any blocking Docker call in UpdateContainer so
+// DrainDetached can never race wg.Add against wg.Wait; once draining
+// has begun (updClosed), new updates are refused.
+func (s *Service) beginUpdate() bool {
+	s.updMu.Lock()
+	defer s.updMu.Unlock()
+	if s.updClosed {
+		return false
+	}
+	s.wg.Add(1)
+	return true
 }
 
 // Option configures a Service.
@@ -263,9 +279,10 @@ type MutationResult struct {
 }
 
 type resolvedTarget struct {
-	id      string
-	name    string
-	running bool
+	id         string
+	name       string
+	running    bool
+	autoRemove bool
 }
 
 func (s *Service) resolve(ctx context.Context, target string) (resolvedTarget, error) {
@@ -284,6 +301,9 @@ func (s *Service) resolve(ctx context.Context, target string) (resolvedTarget, e
 	r := resolvedTarget{id: ins.ID, name: strings.TrimPrefix(ins.Name, "/")}
 	if ins.State != nil {
 		r.running = ins.State.Running || ins.State.Status == container.StateRunning
+	}
+	if ins.HostConfig != nil {
+		r.autoRemove = ins.HostConfig.AutoRemove
 	}
 	return r, nil
 }
@@ -420,6 +440,15 @@ func (s *Service) RemoveContainer(ctx context.Context, target string, force bool
 		}
 	}
 	if _, err := s.docker.ContainerRemove(ctx, r.id, moby.ContainerRemoveOptions{Force: false, RemoveVolumes: false}); err != nil {
+		// AutoRemove containers are deleted by the daemon on stop; a
+		// subsequent remove then reports "no such container" although
+		// the desired end state (gone) is already reached.
+		if r.autoRemove && r.running {
+			if _, ierr := s.docker.ContainerInspect(ctx, r.id, moby.ContainerInspectOptions{}); ierr != nil {
+				outcome = "ok"
+				return MutationResult{Status: "removed", ID: r.id, Name: r.name}, nil
+			}
+		}
 		return MutationResult{}, fmt.Errorf("remove container %q: %w", target, err)
 	}
 	outcome = "ok"
