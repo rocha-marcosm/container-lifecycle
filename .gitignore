@@ -1,0 +1,10 @@
+# Local agent/MCP configuration (may contain bearer tokens)
+.agents/
+.opencode/
+
+# Local environment files and secrets
+.env
+*.env
+
+# Built binary
+/container-lifecycle
