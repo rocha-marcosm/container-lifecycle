@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -19,7 +21,10 @@ import (
 func writeStdCopyFrame(w io.Writer, stream stdcopy.StdType, data []byte) error {
 	var hdr [8]byte
 	hdr[0] = byte(stream)
-	binary.BigEndian.PutUint32(hdr[4:], uint32(len(data)))
+	if len(data) > math.MaxUint32 {
+		return fmt.Errorf("stdcopy frame too large: %d", len(data))
+	}
+	binary.BigEndian.PutUint32(hdr[4:], uint32(len(data))) //nolint:gosec // bounds checked above
 	if _, err := w.Write(hdr[:]); err != nil {
 		return err
 	}
@@ -93,7 +98,7 @@ func (f *fakeExecAPI) ExecInspect(context.Context, string, moby.ExecInspectOptio
 func TestContainerExecAdapterStdcopyAndPolling(t *testing.T) {
 	clientConn, serverConn := net.Pipe()
 	go func() {
-		defer serverConn.Close()
+		defer func() { _ = serverConn.Close() }()
 		_ = writeStdCopyFrame(serverConn, stdcopy.Stdout, []byte("hello stdout\n"))
 		_ = writeStdCopyFrame(serverConn, stdcopy.Stderr, []byte("hello stderr\n"))
 	}()
@@ -125,7 +130,7 @@ func TestContainerExecAdapterStdcopyAndPolling(t *testing.T) {
 func TestContainerExecAdapterCancelAndTimeout(t *testing.T) {
 	// Context canceled while streaming -> returns context.Canceled (AfterFunc unblocks).
 	clientConn, serverConn := net.Pipe()
-	defer serverConn.Close()
+	defer func() { _ = serverConn.Close() }()
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		time.Sleep(15 * time.Millisecond)
@@ -141,7 +146,7 @@ func TestContainerExecAdapterCancelAndTimeout(t *testing.T) {
 
 	// Context deadline exceeded while streaming -> returns partial output + TimedOut: true.
 	clientConn2, serverConn2 := net.Pipe()
-	defer serverConn2.Close()
+	defer func() { _ = serverConn2.Close() }()
 	go func() {
 		_ = writeStdCopyFrame(serverConn2, stdcopy.Stdout, []byte("partial"))
 		// Keep serverConn2 open until deadline fires.
@@ -165,7 +170,7 @@ func TestContainerExecAdapterErrors(t *testing.T) {
 	// Corrupted stdcopy frame -> copyErr.
 	clientConn, serverConn := net.Pipe()
 	go func() {
-		defer serverConn.Close()
+		defer func() { _ = serverConn.Close() }()
 		_, _ = serverConn.Write([]byte{99, 0, 0, 0, 0, 0, 0, 1, 'x'}) // invalid stream type 99
 	}()
 	api := &fakeExecAPI{

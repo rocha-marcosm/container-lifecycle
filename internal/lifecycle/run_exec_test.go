@@ -133,14 +133,14 @@ func TestRunContainerSuccessAndGuardrailDefaults(t *testing.T) {
 	if len(cc.HostConfig.SecurityOpt) != 1 || cc.HostConfig.SecurityOpt[0] != "no-new-privileges:true" {
 		t.Errorf("SecurityOpt = %v, want [no-new-privileges:true]", cc.HostConfig.SecurityOpt)
 	}
-	if cc.HostConfig.Resources.PidsLimit == nil || *cc.HostConfig.Resources.PidsLimit != 1024 {
-		t.Errorf("PidsLimit = %v, want 1024", cc.HostConfig.Resources.PidsLimit)
+	if cc.HostConfig.PidsLimit == nil || *cc.HostConfig.PidsLimit != 1024 {
+		t.Errorf("PidsLimit = %v, want 1024", cc.HostConfig.PidsLimit)
 	}
-	if cc.HostConfig.Resources.Memory != 2<<30 {
-		t.Errorf("Memory = %d, want %d", cc.HostConfig.Resources.Memory, int64(2<<30))
+	if cc.HostConfig.Memory != 2<<30 {
+		t.Errorf("Memory = %d, want %d", cc.HostConfig.Memory, int64(2<<30))
 	}
-	if cc.HostConfig.Resources.NanoCPUs != 2_000_000_000 {
-		t.Errorf("NanoCPUs = %d, want 2000000000", cc.HostConfig.Resources.NanoCPUs)
+	if cc.HostConfig.NanoCPUs != 2_000_000_000 {
+		t.Errorf("NanoCPUs = %d, want 2000000000", cc.HostConfig.NanoCPUs)
 	}
 	if cc.HostConfig.LogConfig.Type != "json-file" || cc.HostConfig.LogConfig.Config["max-size"] != "10m" || cc.HostConfig.LogConfig.Config["max-file"] != "3" {
 		t.Errorf("LogConfig = %+v, want json-file max-size=10m max-file=3", cc.HostConfig.LogConfig)

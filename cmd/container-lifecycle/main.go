@@ -44,7 +44,7 @@ func run() int {
 		logger.Error("init docker client", "error", err)
 		return 1
 	}
-	defer closeDocker()
+	defer func() { _ = closeDocker() }()
 
 	// Self-detection: an explicit SELF_CONTAINER_ID that cannot be
 	// inspected fails startup; otherwise fall back to the hostname.
@@ -133,7 +133,7 @@ func runHealthcheck(listenAddr string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		fmt.Fprintf(os.Stderr, "healthcheck: %s: status %d\n", url, resp.StatusCode)
 		return 1
