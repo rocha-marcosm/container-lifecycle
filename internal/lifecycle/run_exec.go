@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,12 @@ const (
 	defaultExecTimeoutSeconds = 30
 	maxExecTimeoutSeconds     = 300
 	maxExecOutputBytes        = 64 * 1024
+
+	defaultRunPidsLimit   int64 = 1024
+	defaultRunMemoryBytes int64 = 2 << 30 // 2 GiB
+
+	CreatedByLabelKey   = "io.github.rocha-marcosm.container-lifecycle.created-by"
+	CreatedByLabelValue = "run_container"
 )
 
 // RunOptions holds the guardrailed parameters for run_container.
@@ -50,11 +57,13 @@ type ExecOptions struct {
 	TimeoutSeconds *int
 }
 
-// ExecResult is returned by exec_container on completion.
+// ExecResult is returned by exec_container on completion or timeout.
 type ExecResult struct {
+	Status          string `json:"status"`
 	ID              string `json:"id"`
 	Name            string `json:"name"`
 	ExitCode        int    `json:"exit_code"`
+	TimedOut        bool   `json:"timed_out,omitempty"`
 	Stdout          string `json:"stdout"`
 	Stderr          string `json:"stderr"`
 	StdoutTruncated bool   `json:"stdout_truncated,omitempty"`
@@ -116,9 +125,16 @@ func parsePorts(specs []string) (network.PortSet, network.PortMap, error) {
 			hostIP = ip
 			hostPort = p
 		}
-		hp, err := strconv.Atoi(hostPort)
-		if err != nil || hp < 1 || hp > 65535 {
-			return nil, nil, fmt.Errorf("invalid host port in %q: must be 1-65535", raw)
+		if !hostIP.IsValid() {
+			hostIP = netip.MustParseAddr("127.0.0.1")
+		}
+		normalizedHostPort := ""
+		if hostPort != "" {
+			hp, err := strconv.Atoi(hostPort)
+			if err != nil || hp < 1 || hp > 65535 {
+				return nil, nil, fmt.Errorf("invalid host port in %q: must be 1-65535 (or empty for ephemeral, e.g. 127.0.0.1::80)", raw)
+			}
+			normalizedHostPort = strconv.Itoa(hp)
 		}
 		cp, err := network.ParsePort(containerPart)
 		if err != nil {
@@ -127,14 +143,47 @@ func parsePorts(specs []string) (network.PortSet, network.PortMap, error) {
 		exposed[cp] = struct{}{}
 		bindings[cp] = append(bindings[cp], network.PortBinding{
 			HostIP:   hostIP,
-			HostPort: strconv.Itoa(hp),
+			HostPort: normalizedHostPort,
 		})
 	}
 	return exposed, bindings, nil
 }
 
+// hostEscapeReason reports why exec into ins would be root-equivalent on the
+// host, or "" if none of the known escape vectors apply.
+func hostEscapeReason(ins container.InspectResponse) string {
+	if hc := ins.HostConfig; hc != nil {
+		switch {
+		case hc.Privileged:
+			return "container is privileged"
+		case len(hc.CapAdd) > 0:
+			return "container has added capabilities"
+		case hc.PidMode.IsHost():
+			return "container shares the host PID namespace"
+		case hc.IpcMode.IsHost():
+			return "container shares the host IPC namespace"
+		case hc.NetworkMode.IsHost():
+			return "container shares the host network namespace"
+		}
+	}
+	for _, m := range ins.Mounts {
+		if m.Source == "" {
+			continue
+		}
+		src := path.Clean(m.Source)
+		switch {
+		case src == "/", src == "/var/run", src == "/run",
+			strings.HasSuffix(src, "/docker.sock"),
+			strings.HasSuffix(src, "/containerd.sock"):
+			return fmt.Sprintf("container mounts host path %s", m.Source)
+		}
+	}
+	return ""
+}
+
 // RunContainer creates and starts a new container with guardrailed options
-// (no privileged mode, no host bind mounts, no host namespaces).
+// (no privileged mode, no host bind mounts, no host namespaces, loopback
+// port default, no-new-privileges, PID/memory caps, and ownership label).
 func (s *Service) RunContainer(ctx context.Context, opts RunOptions) (RunResult, error) {
 	start := time.Now()
 	outcome := "error"
@@ -146,7 +195,9 @@ func (s *Service) RunContainer(ctx context.Context, opts RunOptions) (RunResult,
 	if auditTarget == "" {
 		auditTarget = image
 	}
-	defer func() { s.audit(start, "run_container", auditTarget, resolvedID, outcome) }()
+	defer func() {
+		s.audit(start, "run_container", auditTarget, resolvedID, outcome, "image", truncateAuditField(image))
+	}()
 
 	if image == "" {
 		return RunResult{}, fmt.Errorf("image is required")
@@ -179,16 +230,25 @@ func (s *Service) RunContainer(ctx context.Context, opts RunOptions) (RunResult,
 		}
 	}
 
+	pids := defaultRunPidsLimit
 	cfg := &container.Config{
 		Image:        image,
 		Cmd:          opts.Cmd,
 		Env:          opts.Env,
 		WorkingDir:   opts.WorkingDir,
 		ExposedPorts: exposed,
+		Labels: map[string]string{
+			CreatedByLabelKey: CreatedByLabelValue,
+		},
 	}
 	hostCfg := &container.HostConfig{
 		PortBindings:  bindings,
 		RestartPolicy: restartPolicy,
+		SecurityOpt:   []string{"no-new-privileges:true"},
+		Resources: container.Resources{
+			PidsLimit: &pids,
+			Memory:    defaultRunMemoryBytes,
+		},
 	}
 
 	created, err := s.docker.ContainerCreate(ctx, moby.ContainerCreateOptions{
@@ -205,7 +265,9 @@ func (s *Service) RunContainer(ctx context.Context, opts RunOptions) (RunResult,
 		// Best-effort cleanup with a fresh uncanceled context so a canceled
 		// caller ctx does not leave an orphaned created container behind.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		_, _ = s.docker.ContainerRemove(cleanupCtx, created.ID, moby.ContainerRemoveOptions{Force: false, RemoveVolumes: false})
+		if _, rmErr := s.docker.ContainerRemove(cleanupCtx, created.ID, moby.ContainerRemoveOptions{Force: false, RemoveVolumes: false}); rmErr != nil {
+			s.log().Error("cleanup created container after start failure", "id", created.ID, "error", rmErr)
+		}
 		cancel()
 		return RunResult{}, fmt.Errorf("start created container %q: %w", created.ID, err)
 	}
@@ -219,56 +281,55 @@ func (s *Service) RunContainer(ctx context.Context, opts RunOptions) (RunResult,
 	}, nil
 }
 
-// ExecContainer runs a non-privileged, non-TTY command inside a running
-// container with deny-list enforcement, in-flight locking, timeout cap,
-// and per-stream output size cap.
+// ExecContainer runs a non-TTY, not-privileged exec inside a running
+// container with deny-list enforcement, host-escape refusal, in-flight
+// locking, timeout cap (detaching on timeout), and per-stream output cap.
 func (s *Service) ExecContainer(ctx context.Context, opts ExecOptions) (ExecResult, error) {
 	start := time.Now()
-	outcome := "error"
-	var resolvedID string
-	defer func() { s.audit(start, "exec_container", opts.Container, resolvedID, outcome) }()
-
+	cmdAudit := truncateAuditField(strings.Join(opts.Cmd, " "))
 	if len(opts.Cmd) == 0 || strings.TrimSpace(opts.Cmd[0]) == "" {
+		s.audit(start, "exec_container", opts.Container, "", "error", "cmd", cmdAudit)
 		return ExecResult{}, fmt.Errorf("cmd must be a non-empty command array")
 	}
 	timeoutSecs, err := execTimeoutSeconds(opts.TimeoutSeconds)
 	if err != nil {
+		s.audit(start, "exec_container", opts.Container, "", "error", "cmd", cmdAudit)
 		return ExecResult{}, err
 	}
 
-	_, r, unlock, oc, err := s.prepareMutationInspect(ctx, opts.Container)
-	resolvedID = r.id
-	if oc != "" {
-		outcome = oc
-	}
-	if err != nil {
-		return ExecResult{}, err
-	}
-	defer unlock()
+	return runMutation(s, ctx, "exec_container", opts.Container, func(ins container.InspectResponse, r resolvedTarget) (ExecResult, error) {
+		if reason := hostEscapeReason(ins); reason != "" {
+			return ExecResult{}, fmt.Errorf("%w: %s (%s)", ErrContainerDenied, r.name, reason)
+		}
+		if !r.running {
+			return ExecResult{}, fmt.Errorf("container %q is not running", r.name)
+		}
 
-	if !r.running {
-		return ExecResult{}, fmt.Errorf("container %q is not running", r.name)
-	}
+		execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSecs)*time.Second)
+		defer cancel()
 
-	execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSecs)*time.Second)
-	defer cancel()
+		out, err := s.docker.ContainerExec(execCtx, r.id, ExecSpec{
+			Cmd:        opts.Cmd,
+			WorkingDir: opts.WorkingDir,
+		}, maxExecOutputBytes)
+		if err != nil {
+			return ExecResult{}, fmt.Errorf("exec in container %q: %w", r.name, err)
+		}
 
-	out, err := s.docker.ContainerExec(execCtx, r.id, ExecSpec{
-		Cmd:        opts.Cmd,
-		WorkingDir: opts.WorkingDir,
-	}, maxExecOutputBytes)
-	if err != nil {
-		return ExecResult{}, fmt.Errorf("exec in container %q: %w", r.name, err)
-	}
-
-	outcome = "ok"
-	return ExecResult{
-		ID:              r.id,
-		Name:            r.name,
-		ExitCode:        out.ExitCode,
-		Stdout:          out.Stdout,
-		Stderr:          out.Stderr,
-		StdoutTruncated: out.StdoutTruncated,
-		StderrTruncated: out.StderrTruncated,
-	}, nil
+		status := "exited"
+		if out.TimedOut {
+			status = "timed_out"
+		}
+		return ExecResult{
+			Status:          status,
+			ID:              r.id,
+			Name:            r.name,
+			ExitCode:        out.ExitCode,
+			TimedOut:        out.TimedOut,
+			Stdout:          out.Stdout,
+			Stderr:          out.Stderr,
+			StdoutTruncated: out.StdoutTruncated,
+			StderrTruncated: out.StderrTruncated,
+		}, nil
+	}, "cmd", cmdAudit)
 }

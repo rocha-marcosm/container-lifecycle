@@ -65,7 +65,7 @@ func run() int {
 	}
 	svc := lifecycle.NewService(docker, cfg.DenyList, selfID, lifecycle.WithLogger(logger))
 	handler, err := server.NewHandler(svc, server.Config{
-		AuthToken: cfg.AuthToken, AllowedOrigins: cfg.AllowedOrigins, Logger: logger,
+		AuthToken: cfg.AuthToken, AllowedOrigins: cfg.AllowedOrigins, Logger: logger, EnableExec: cfg.EnableExec,
 	})
 	if err != nil {
 		logger.Error("init http handler", "error", err)

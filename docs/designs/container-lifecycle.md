@@ -10,9 +10,9 @@
 
 `container-lifecycle` is a multi-architecture (`linux/amd64` and `linux/arm64`) Go MCP server packaged as a single static binary on `gcr.io/distroless/static-debian12`. It runs on a Docker host with `/var/run/docker.sock` mounted and exposes a stateless Streamable HTTP endpoint (`/mcp`) plus a liveness endpoint (`/healthz`) for trusted local AI agents on a private network.
 
-The server exposes exactly seven MCP tools:
+The server exposes eight MCP tools by default, or nine when `ENABLE_EXEC=true` (see [ADR 0001](../adr/0001-add-run-and-exec-tools.md)):
 
-*   **Mutating lifecycle tools (5):** `start_container`, `stop_container`, `restart_container`, `remove_container`, and `update_container`.
+*   **Mutating lifecycle tools (6 default, 7 with `ENABLE_EXEC=true`):** `start_container`, `stop_container`, `restart_container`, `remove_container`, `update_container`, `run_container`, and opt-in `exec_container`.
 *   **Read-only discovery tools (2):** `list_containers` and `get_container`.
 
 Mutating actions match the behavioral model of [Dozzle container actions](https://dozzle.dev/guide/actions). `remove_container` leaves volumes untouched and refuses to delete running containers unless `force=true` is passed. `update_container` runs synchronously: it pulls the latest image, stops and renames the existing container, recreates it in place with its configuration, bind mounts, networks, and existing volumes (including anonymous ones), waits for a 10-second stability window and any configured health check, and rolls back to the renamed backup container if creation, start, or verification fails.
@@ -21,7 +21,7 @@ A configurable environment-variable deny list blocks mutating actions against pr
 
 ## The Problem
 
-Giving an AI agent direct access to the Docker CLI or unrestricted Docker MCP tools exposes operations unrelated to container lifecycle management: `exec`, privileged container creation, arbitrary host bind mounts, secret inspection from environment variables, and destructive volume/network pruning.
+Giving an AI agent direct access to the Docker CLI or unrestricted Docker MCP tools exposes operations unrelated to guardrailed container lifecycle management: unrestricted `exec`, privileged container creation, arbitrary host bind mounts, unguarded secret inspection from environment variables, and destructive volume/network pruning.
 
 Existing tools do not fit interactive agent workflows:
 
@@ -35,7 +35,7 @@ Existing tools do not fit interactive agent workflows:
 
 *   Run as a single static Go 1.25+ binary (`CGO_ENABLED=0`) on `gcr.io/distroless/static-debian12` (no shell or package manager) supporting `linux/amd64` and `linux/arm64`.
 *   Expose a stateless Streamable HTTP MCP endpoint (`/mcp`) with optional constant-time bearer token auth and cross-origin/DNS-rebinding protection via `net/http.CrossOriginProtection` and the MCP SDK.
-*   Expose exactly seven tools: `start_container`, `stop_container`, `restart_container`, `remove_container`, `update_container`, `list_containers`, and `get_container`.
+*   Expose eight guardrailed tools by default (`start_container`, `stop_container`, `restart_container`, `remove_container`, `update_container`, `run_container`, `list_containers`, and `get_container`) plus opt-in `exec_container` when `ENABLE_EXEC=true` (see [ADR 0001](../adr/0001-add-run-and-exec-tools.md)).
 *   Implement synchronous `update_container` preserving container configuration, bind mounts, existing anonymous volumes, and attached networks, with automatic rollback on creation, start, or verification failure.
 *   Leave volumes untouched in `remove_container` and refuse running containers unless `force=true` is passed.
 *   Block mutating calls against the server's own container by default via a configurable deny list.
@@ -45,7 +45,7 @@ Existing tools do not fit interactive agent workflows:
 
 ## Non-Goals
 
-*   Exposing container logs, live resource stats/metrics, `exec`, or file read/write tools.
+*   Exposing container logs, live resource stats/metrics, or file read/write tools. (Guardrailed `run_container` and opt-in `exec_container` were added later via [ADR 0001](../adr/0001-add-run-and-exec-tools.md).)
 *   Exposing image pruning, volume management, or network management tools.
 *   Modifying `docker-compose.yml` or other IaC files on disk (a subsequent `docker compose up` can revert updates made through `update_container`).
 *   Scheduled auto-updates, webhook notifications, SSE progress notifications, rollback history databases, startup orphan-backup scanners, or multi-host/Swarm orchestration.
@@ -249,7 +249,7 @@ Exact preservation and edge-case rules during recreate:
 
 | Risk | Impact | Mitigation |
 | :--- | :--- | :--- |
-| **`docker.sock` is root-equivalent on the host** | A compromised caller or prompt-injected agent can mutate containers or pull arbitrary images. | Document clearly that this server is for trusted LAN agents only; restrict tool surface to seven tools; support optional `AUTH_TOKEN` and `DENY_LIST`; warn at startup on non-loopback binds without `AUTH_TOKEN`. |
+| **`docker.sock` is root-equivalent on the host** | A compromised caller or prompt-injected agent can mutate containers, pull arbitrary images, or (if `ENABLE_EXEC=true`) inspect secrets inside non-denied containers. | Document clearly that this server is for trusted LAN agents only; restrict tool surface to 8 guardrailed tools by default (9 with opt-in `ENABLE_EXEC=true`); refuse `exec_container` on host-escape containers; require `AUTH_TOKEN` on non-loopback binds; support `DENY_LIST`. |
 | **`rollback_failed` leaves container down with backup renamed** | Target service stays offline until manual intervention. | Detach post-stop context (`5m` timeout) and drain via `WaitGroup` on `SIGTERM`; leave `<name>-backup-<unix-nano>` intact; return `rollback_failed` with backup name and log `ERROR`. |
 | **`docker compose up` reverts updated containers** | Container silently rolls back to the version declared in `compose.yaml`. | Documented as a non-goal in `README.md`; Compose files on disk are never modified. |
 | **Registry pull failure or rate limit during `update_container`** | Update cannot proceed. | Pull image *before* stopping the existing container; drain/check JSON stream errors; fail cleanly with old container untouched. |
@@ -324,7 +324,7 @@ Work is organized into four incremental phases. Each phase leaves the repository
     *   Emit structured JSON `slog` audit records (`tool`, `target`, `resolved_id`, `outcome`, `duration_ms`) for every call.
     *   `ListContainers(ctx, includeStopped)`: return `{id, name, image, state, status, health, ports, created, denied}` parsing `health` from Docker's `Status` string without calling `ContainerInspect`.
     *   `GetContainer(ctx, target)`: return `{id, name, image, image_id, state, exit_code, health_status, failing_streak, restart_policy, mounts, networks, env_keys, denied}` omitting all `Config.Env` values.
-    *   `StartContainer` / `StopContainer` / `RestartContainer`: resolve canonical 64-char ID and normalized name, check deny list, acquire lock on ID + name, validate `timeout_seconds` (omitted → `10s`, `0` allowed, negative rejected), call Docker API, return typed result (`status`: `started`, `stopped`, `restarted`).
+    *   `StartContainer` / `StopContainer` / `RestartContainer`: validate cheap arguments up front (`timeout_seconds`: omitted → `10s`, `0` allowed, negative rejected, emitting an `"error"` audit record without inspecting or locking), resolve canonical 64-char ID and normalized name, check deny list, acquire lock on ID + name, call Docker API, return typed result (`status`: `started`, `stopped`, `restarted`).
     *   `RemoveContainer(ctx, target, force)`: resolve, check deny list, acquire lock. Reject running container when `!force`. When `force=true` on a running container, call `ContainerStop` (`10s` timeout), then `ContainerRemove` with `Force: false` and `RemoveVolumes: false`. Return `{status: "removed", id, name}`.
     *   `UpdateContainer(ctx, target, force)`: resolve, check deny list, acquire lock on ID + name. Pull image, drain and close `ImagePull` body while checking JSON error events. Compare `container.Image` vs. `ImageInspect(ref).ID`; return `already_up_to_date` if equal and `!force`. Otherwise increment `WaitGroup`, detach context with `5m` timeout, stop old container (`10s`), rename to `<name>-backup-<unix-nano>`, create new container (deduplicating `HostConfig.Mounts` and `HostConfig.Binds` by `Destination`, clearing ephemeral `Config.Hostname`), attach secondary networks (skipping `host`/`none`/`container:<id>`, stripping auto-generated short-ID aliases and dynamic `IPAddress`/`MacAddress`), start new container, wait `10s` stability window, and if `HEALTHCHECK` is configured poll every `1s` up to `120s` (aborting immediately on exit/OOM/`unhealthy`; `starting` at timeout fails). On pass, remove backup and return `updated`. On any error during create, network connect, start, stability, or healthcheck, stop/remove new container (if created), rename backup back, start backup, and return `rolled_back` (or `rollback_failed` leaving the backup intact and logging `ERROR`).
 

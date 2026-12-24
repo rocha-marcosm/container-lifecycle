@@ -12,6 +12,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	t.Setenv("DENY_LIST", "")
 	t.Setenv("SELF_CONTAINER_ID", "")
 	t.Setenv("ALLOWED_ORIGINS", "")
+	t.Setenv("ENABLE_EXEC", "")
 
 	cfg, err := loadConfig()
 	if err != nil {
@@ -19,6 +20,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 	if cfg.ListenAddr != ":8080" {
 		t.Errorf("ListenAddr = %q, want :8080", cfg.ListenAddr)
+	}
+	if cfg.EnableExec {
+		t.Error("EnableExec = true, want default false")
 	}
 	if cfg.AuthToken != "" || cfg.SelfContainerID != "" {
 		t.Errorf("token/self = %q/%q, want empty", cfg.AuthToken, cfg.SelfContainerID)
@@ -60,6 +64,25 @@ func TestLoadConfigWhitespaceTokenRejected(t *testing.T) {
 	t.Setenv("AUTH_TOKEN", "   ")
 	if _, err := loadConfig(); err == nil {
 		t.Fatal("whitespace-only AUTH_TOKEN: want error, got nil")
+	}
+}
+
+func TestLoadConfigEnableExec(t *testing.T) {
+	t.Setenv("ENABLE_EXEC", "true")
+	cfg, err := loadConfig()
+	if err != nil || !cfg.EnableExec {
+		t.Fatalf("ENABLE_EXEC=true: cfg=%+v err=%v", cfg, err)
+	}
+
+	t.Setenv("ENABLE_EXEC", "false")
+	cfg, err = loadConfig()
+	if err != nil || cfg.EnableExec {
+		t.Fatalf("ENABLE_EXEC=false: cfg=%+v err=%v", cfg, err)
+	}
+
+	t.Setenv("ENABLE_EXEC", "ture")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("ENABLE_EXEC=ture: want error, got nil")
 	}
 }
 

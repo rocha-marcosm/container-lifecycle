@@ -752,8 +752,8 @@ func TestAuditTruncatesOversizedTarget(t *testing.T) {
 		t.Fatalf("got %d audit records, want 1", len(recs))
 	}
 	loggedTarget, _ := recs[0]["target"].(string)
-	if len(loggedTarget) >= len(oversized) || len(loggedTarget) > 256 {
-		t.Errorf("logged target length = %d, want truncated (<=256)", len(loggedTarget))
+	if got := len([]rune(loggedTarget)); got != 128+3 {
+		t.Errorf("logged target rune length = %d, want %d", got, 128+3)
 	}
 	if !strings.HasSuffix(loggedTarget, "...") {
 		t.Errorf("logged target %q should indicate truncation with ...", loggedTarget)
