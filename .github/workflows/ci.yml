@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -71,9 +75,113 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
 
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build native linux/amd64 image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: container-lifecycle:smoke
+          cache-from: type=gha,scope=amd64
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=amd64' || '' }}
+      - name: Verify built image
+        run: |
+          set -euo pipefail
+          IMAGE="container-lifecycle:smoke"
+          CONTAINER="cl-smoke"
+
+          cleanup() {
+            docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          echo "1. Missing AUTH_TOKEN must fail fast on default non-loopback LISTEN_ADDR"
+          if docker run --rm "$IMAGE"; then
+            echo "FAIL: container exited 0 without AUTH_TOKEN"
+            exit 1
+          fi
+          echo "PASS: missing AUTH_TOKEN exited non-zero"
+
+          echo "2. Image user must be 1001:1001"
+          user="$(docker image inspect --format '{{.Config.User}}' "$IMAGE")"
+          if [ "$user" != "1001:1001" ]; then
+            echo "FAIL: expected image user 1001:1001, got '$user'"
+            exit 1
+          fi
+          echo "PASS: image user is $user"
+
+          echo "Starting container with AUTH_TOKEN..."
+          docker run -d --name "$CONTAINER" \
+            -e AUTH_TOKEN=smoke-test-token \
+            -p 127.0.0.1:18080:8080 \
+            "$IMAGE" >/dev/null
+
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          echo "3. GET /healthz must return HTTP 200 with body ok"
+          health_resp="$(curl -sS -w '\n%{http_code}' http://127.0.0.1:18080/healthz)"
+          health_code="$(printf '%s\n' "$health_resp" | tail -n1)"
+          health_body="$(printf '%s\n' "$health_resp" | sed '$d')"
+          if [ "$health_code" != "200" ] || [ "$health_body" != "ok" ]; then
+            echo "FAIL: /healthz returned HTTP $health_code body='$health_body'"
+            exit 1
+          fi
+          echo "PASS: /healthz returned HTTP 200 ok"
+
+          echo "4. /container-lifecycle -healthcheck must exit 0"
+          docker exec "$CONTAINER" /container-lifecycle -healthcheck
+          echo "PASS: -healthcheck exited 0"
+
+          echo "5. Unauthenticated POST /mcp must return HTTP 401"
+          unauth_code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/mcp \
+            -H 'Content-Type: application/json' \
+            -H 'Accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}')"
+          if [ "$unauth_code" != "401" ]; then
+            echo "FAIL: unauthenticated /mcp returned HTTP $unauth_code, expected 401"
+            exit 1
+          fi
+          echo "PASS: unauthenticated /mcp returned HTTP 401"
+
+          echo "6. Authenticated POST /mcp initialize must match const version in internal/server/server.go"
+          expected_version="$(sed -nE 's/^const version = "([^"]+)"$/\1/p' internal/server/server.go)"
+          if [ -z "$expected_version" ]; then
+            echo "FAIL: could not parse const version from internal/server/server.go"
+            exit 1
+          fi
+          init_resp="$(curl -sS -X POST http://127.0.0.1:18080/mcp \
+            -H 'Content-Type: application/json' \
+            -H 'Accept: application/json, text/event-stream' \
+            -H 'Authorization: Bearer smoke-test-token' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}')"
+          actual_version="$(printf '%s' "$init_resp" | python3 -c '
+          import json, sys
+          raw = sys.stdin.read()
+          for line in raw.splitlines():
+              if line.startswith("data:"):
+                  raw = line[5:].strip()
+                  break
+          print(json.loads(raw)["result"]["serverInfo"]["version"])
+          ')"
+          if [ "$actual_version" != "$expected_version" ]; then
+            echo "FAIL: serverInfo.version='$actual_version', expected '$expected_version'"
+            exit 1
+          fi
+          echo "PASS: serverInfo.version matches $expected_version"
+
   build-check:
-    needs: [test]
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    needs: [test, lint, docker-lint, gitleaks, smoke-test]
+    if: ${{ !failure() && !cancelled() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -85,9 +193,10 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: false
+          cache-from: type=gha,scope=multi-arch
 
   publish:
-    needs: [test]
+    needs: [test, lint, docker-lint, gitleaks, smoke-test]
     permissions:
       contents: read
       packages: write
@@ -119,3 +228,5 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=multi-arch
+          cache-to: type=gha,mode=max,scope=multi-arch
