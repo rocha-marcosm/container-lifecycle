@@ -33,7 +33,7 @@ Existing tools do not fit interactive agent workflows:
 
 ## Goals
 
-*   Run as a single static Go 1.25+ binary (`CGO_ENABLED=0`) on `gcr.io/distroless/static-debian12` (no shell or package manager) supporting `linux/amd64` and `linux/arm64`.
+*   Run as a single static Go 1.27+ binary (`CGO_ENABLED=0`) on `gcr.io/distroless/static-debian12` (no shell or package manager) supporting `linux/amd64` and `linux/arm64`.
 *   Expose a stateless Streamable HTTP MCP endpoint (`/mcp`) with optional constant-time bearer token auth and cross-origin/DNS-rebinding protection via `net/http.CrossOriginProtection` and the MCP SDK.
 *   Expose eight guardrailed tools by default (`start_container`, `stop_container`, `restart_container`, `remove_container`, `update_container`, `run_container`, `list_containers`, and `get_container`) plus opt-in `exec_container` when `ENABLE_EXEC=true` (see [ADR 0001](../adr/0001-add-run-and-exec-tools.md)).
 *   Implement synchronous `update_container` preserving container configuration, bind mounts, existing anonymous volumes, and attached networks, with automatic rollback on creation, start, or verification failure.
@@ -91,7 +91,7 @@ Existing tools do not fit interactive agent workflows:
                                 | Optional: Authorization: Bearer ...
                                 v
 +-------------------------------------------------------------------+
-| container-lifecycle (Go 1.25 static binary, distroless/static)    |
+| container-lifecycle (Go 1.27 static binary, distroless/static)    |
 |                                                                   |
 |  [HTTP Layer: internal/server]                                    |
 |   - GET /healthz (lightweight 200 OK process liveness)            |
@@ -261,7 +261,7 @@ Exact preservation and edge-case rules during recreate:
 
 *   **Security & Privacy:** Direct `docker.sock` access is root-equivalent on the host. Tool scoping and the deny list are guardrails for trusted private-network agents. Optional bearer token auth uses `crypto/subtle.ConstantTimeCompare`. `http.NewCrossOriginProtection()` blocks cross-site browser requests while allowing non-browser MCP clients that omit `Origin`.
 *   **Performance & Latency:** `list_containers`, `get_container`, and `start_container` perform a single Docker Engine API round-trip (no N+1 `ContainerInspect` in `list_containers`). `stop_container` and `restart_container` wait up to the stop timeout (default `10s`). `update_container` duration equals image pull time + stop timeout + `10s` stability window + healthcheck wait (up to `120s`).
-*   **Image Footprint & Compatibility:** Multi-stage Docker build producing a static Go 1.25 binary (`CGO_ENABLED=0`) for `linux/amd64` and `linux/arm64` on `gcr.io/distroless/static-debian12` running as `root` (so `/var/run/docker.sock` works without host-specific `--group-add` GID configuration; optional non-root `--group-add` note documented in `README.md`).
+*   **Image Footprint & Compatibility:** Multi-stage Docker build producing a static Go 1.27 binary (`CGO_ENABLED=0`) for `linux/amd64` and `linux/arm64` on `gcr.io/distroless/static-debian12` running as `root` (so `/var/run/docker.sock` works without host-specific `--group-add` GID configuration; optional non-root `--group-add` note documented in `README.md`).
 *   **Observability:** Structured JSON logs to `stdout` (`log/slog`) covering startup config (never logging `AUTH_TOKEN`), self-detection result, deny-list matches, every tool call (`tool`, `target`, `resolved_id`, `outcome`, `duration_ms`), and update/rollback phase transitions.
 *   **Rollout & Rollback:** Released as multi-arch images (`latest`, `sha-<short>`, and semver tags on `v*`) to `ghcr.io/rocha-marcosm/container-lifecycle`. Operators roll back the server by pinning a previous image tag or digest.
 
@@ -291,7 +291,7 @@ Work is organized into four incremental phases. Each phase leaves the repository
 #### 1. `go.mod` and `go.sum` (Create)
 
 *   **Type / Scope**: Go module definition and lockfile.
-*   **Proposed Changes**: Initialize module `github.com/rocha-marcosm/container-lifecycle` targeting **`go 1.25`**. Add exactly two direct dependencies: `github.com/modelcontextprotocol/go-sdk` (latest v1.x) and `github.com/moby/moby/client` (latest stable release). Add no other direct dependencies.
+*   **Proposed Changes**: Initialize module `github.com/rocha-marcosm/container-lifecycle` targeting **`go 1.27`**. Add exactly two direct dependencies: `github.com/modelcontextprotocol/go-sdk` (latest v1.x) and `github.com/moby/moby/client` (latest stable release). Add no other direct dependencies.
 
 #### 2. `cmd/container-lifecycle/config.go` and `cmd/container-lifecycle/config_test.go` (Create)
 
@@ -359,7 +359,7 @@ Work is organized into four incremental phases. Each phase leaves the repository
 #### 11. `Dockerfile` and `.dockerignore` (Create)
 
 *   **Type / Scope**: Multi-stage, multi-arch container build.
-*   **Proposed Changes**: Builder stage uses `FROM --platform=$BUILDPLATFORM golang:1.25 AS builder`, runs `CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags="-s -w" -o /container-lifecycle ./cmd/container-lifecycle`. Final stage uses `gcr.io/distroless/static-debian12` (running as `root` for out-of-the-box `/var/run/docker.sock` access), copies `/container-lifecycle`, exposes `8080`, defines `HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 CMD ["/container-lifecycle", "-healthcheck"]`, and sets `ENTRYPOINT ["/container-lifecycle"]`. `.dockerignore` excludes `.git`, `docs/`, `concepts_brief.md`, `design_draft.md`, `*_report.md`, and test artifacts.
+*   **Proposed Changes**: Builder stage uses `FROM --platform=$BUILDPLATFORM golang:1.27 AS builder`, runs `CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags="-s -w" -o /container-lifecycle ./cmd/container-lifecycle`. Final stage uses `gcr.io/distroless/static-debian12` (running as `root` for out-of-the-box `/var/run/docker.sock` access), copies `/container-lifecycle`, exposes `8080`, defines `HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 CMD ["/container-lifecycle", "-healthcheck"]`, and sets `ENTRYPOINT ["/container-lifecycle"]`. `.dockerignore` excludes `.git`, `docs/`, `concepts_brief.md`, `design_draft.md`, `*_report.md`, and test artifacts.
 
 #### 12. `.github/workflows/ci.yml` (Create)
 
