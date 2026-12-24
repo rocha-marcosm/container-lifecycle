@@ -32,7 +32,7 @@ Do not assume a host Go or linter toolchain exists. Validate with the same build
    ```sh
    docker run --rm -v "$PWD:/src" -w /src golangci/golangci-lint:v2.16.0 \
      golangci-lint run
-   docker run --rm -i hadolint/hadolint:v2.17.0 \
+   docker run --rm -i ghcr.io/hadolint/hadolint:v2.15.1 \
      hadolint --failure-threshold warning - < Dockerfile
    ```
 
