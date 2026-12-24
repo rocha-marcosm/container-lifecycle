@@ -52,7 +52,7 @@ Endpoints:
 
 ### Hardened deployment
 
-Use [`examples/compose.hardened.yaml`](examples/compose.hardened.yaml) to reduce the blast radius inside the container:
+Use [`examples/compose-example.yaml`](examples/compose-example.yaml) to reduce the blast radius inside the container:
 
 - The image sets `USER 1001:1001` so the process runs as a non-root user and group without extra Compose fields.
 - `group_add` grants access to `/var/run/docker.sock` through the host `docker` group ID.
@@ -80,7 +80,7 @@ To deploy the hardened Compose file on a Docker host:
    AUTH_TOKEN=<output-of-openssl-rand-hex-32>
    ```
 
-3. Copy [`examples/compose.hardened.yaml`](examples/compose.hardened.yaml) to `compose.yaml`, set `DENY_LIST` for critical containers, and start the stack:
+3. Copy [`examples/compose-example.yaml`](examples/compose-example.yaml) to `compose.yaml`, set `DENY_LIST` for critical containers, and start the stack:
 
    ```bash
    docker compose up -d
