@@ -186,7 +186,7 @@ func NewHandler(svc *lifecycle.Service, cfg Config) (http.Handler, error) {
 	if cfg.EnableExec {
 		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "exec_container",
-			Description: "Run a non-TTY exec (not --privileged; runs as the container's default user) inside a running container. Blocked for deny-listed and host-escape containers (privileged, CapAdd, host namespaces, Docker/containerd socket or root mounts). Output capped at 64 KiB/stream; timeout 1-300s (default 30s). On timeout the command is detached, not killed; it may continue running inside the container.",
+			Description: "Run a non-TTY exec (not --privileged; runs as the container's default user) inside a running container. Blocked for deny-listed and host-escape containers (privileged, CapAdd, host/shared namespaces, host devices, or sensitive/socket bind mounts). Output capped at 64 KiB/stream; timeout 1-300s (default 30s). On timeout the command is detached, not killed; it may continue running inside the container.",
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(false)},
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in execIn) (*mcp.CallToolResult, lifecycle.ExecResult, error) {
 			out, err := svc.ExecContainer(ctx, lifecycle.ExecOptions{

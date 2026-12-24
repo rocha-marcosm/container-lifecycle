@@ -115,7 +115,28 @@ func (m Matcher) Denied(id, name string) bool {
 		if e == nname || e == nid {
 			return true
 		}
-		if len(e) >= 12 && len(e) < len(nid) && isHex(e) && strings.HasPrefix(nid, e) {
+		if len(e) >= 12 && len(nid) > len(e) && isHex(e) && strings.HasPrefix(nid, e) {
+			return true
+		}
+	}
+	return false
+}
+
+// DeniedCreationName reports whether name must not be used for a newly
+// created container: either an exact deny-list match, or a >=12-char hex
+// name that is a prefix of (or extends) a >=12-char hex deny entry (such
+// as a denied container's 12-char short ID or the server's own self ID).
+func (m Matcher) DeniedCreationName(name string) bool {
+	nname := normalizeName(name)
+	if nname == "" {
+		return false
+	}
+	for _, e := range m.entries {
+		if e == nname {
+			return true
+		}
+		if len(e) >= 12 && len(nname) >= 12 && isHex(e) && isHex(nname) &&
+			(strings.HasPrefix(e, nname) || strings.HasPrefix(nname, e)) {
 			return true
 		}
 	}

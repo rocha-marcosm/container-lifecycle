@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
 	moby "github.com/moby/moby/client"
 )
@@ -20,8 +21,10 @@ const (
 	maxExecTimeoutSeconds     = 300
 	maxExecOutputBytes        = 64 * 1024
 
-	defaultRunPidsLimit   int64 = 1024
-	defaultRunMemoryBytes int64 = 2 << 30 // 2 GiB
+	defaultRunPidsLimit      int64 = 1024
+	defaultRunMemoryBytes    int64 = 2 << 30       // 2 GiB
+	defaultRunNanoCPUs       int64 = 2_000_000_000 // 2 CPUs
+	defaultMaxConcurrentRuns       = 4
 
 	CreatedByLabelKey   = "io.github.rocha-marcosm.container-lifecycle.created-by"
 	CreatedByLabelValue = "run_container"
@@ -149,8 +152,14 @@ func parsePorts(specs []string) (network.PortSet, network.PortMap, error) {
 	return exposed, bindings, nil
 }
 
+// hasPathPrefix reports whether p equals prefix or lies under it.
+func hasPathPrefix(p, prefix string) bool {
+	return p == prefix || strings.HasPrefix(p, prefix+"/")
+}
+
 // hostEscapeReason reports why exec into ins would be root-equivalent on the
-// host, or "" if none of the known escape vectors apply.
+// host or share another container's namespaces, or "" if none of the known
+// escape vectors apply.
 func hostEscapeReason(ins container.InspectResponse) string {
 	if hc := ins.HostConfig; hc != nil {
 		switch {
@@ -164,17 +173,31 @@ func hostEscapeReason(ins container.InspectResponse) string {
 			return "container shares the host IPC namespace"
 		case hc.NetworkMode.IsHost():
 			return "container shares the host network namespace"
+		case hc.UTSMode.IsHost():
+			return "container shares the host UTS namespace"
+		case hc.CgroupnsMode.IsHost():
+			return "container shares the host cgroup namespace"
+		case hc.UsernsMode.IsHost():
+			return "container shares the host user namespace"
+		case hc.PidMode.IsContainer() || hc.IpcMode.IsContainer() || hc.NetworkMode.IsContainer():
+			return "container shares another container's namespace"
+		case len(hc.Devices) > 0 || len(hc.DeviceRequests) > 0:
+			return "container has host devices"
 		}
 	}
 	for _, m := range ins.Mounts {
-		if m.Source == "" {
+		if m.Source == "" || m.Type != mount.TypeBind {
 			continue
 		}
 		src := path.Clean(m.Source)
 		switch {
-		case src == "/", src == "/var/run", src == "/run",
-			strings.HasSuffix(src, "/docker.sock"),
-			strings.HasSuffix(src, "/containerd.sock"):
+		case src == "/", src == "/var/run", src == "/run", src == "/etc",
+			hasPathPrefix(src, "/run/docker"),
+			hasPathPrefix(src, "/var/run/docker"),
+			hasPathPrefix(src, "/var/lib/docker"),
+			hasPathPrefix(src, "/run/podman"),
+			hasPathPrefix(src, "/run/crio"),
+			strings.HasSuffix(src, ".sock"):
 			return fmt.Sprintf("container mounts host path %s", m.Source)
 		}
 	}
@@ -212,7 +235,7 @@ func (s *Service) RunContainer(ctx context.Context, opts RunOptions) (RunResult,
 	}
 
 	if name != "" {
-		if s.matcher.Denied("", name) {
+		if s.matcher.Denied("", name) || s.matcher.DeniedCreationName(name) {
 			outcome = "denied"
 			return RunResult{}, fmt.Errorf("%w: %s", ErrContainerDenied, name)
 		}
@@ -222,6 +245,15 @@ func (s *Service) RunContainer(ctx context.Context, opts RunOptions) (RunResult,
 			return RunResult{}, err
 		}
 		defer unlock()
+	}
+
+	// Bound aggregate concurrent container creations (including unnamed calls).
+	select {
+	case s.runSem <- struct{}{}:
+		defer func() { <-s.runSem }()
+	default:
+		outcome = "busy"
+		return RunResult{}, ErrContainerBusy
 	}
 
 	if opts.Pull {
@@ -245,9 +277,14 @@ func (s *Service) RunContainer(ctx context.Context, opts RunOptions) (RunResult,
 		PortBindings:  bindings,
 		RestartPolicy: restartPolicy,
 		SecurityOpt:   []string{"no-new-privileges:true"},
+		LogConfig: container.LogConfig{
+			Type:   "json-file",
+			Config: map[string]string{"max-size": "10m", "max-file": "3"},
+		},
 		Resources: container.Resources{
 			PidsLimit: &pids,
 			Memory:    defaultRunMemoryBytes,
+			NanoCPUs:  defaultRunNanoCPUs,
 		},
 	}
 

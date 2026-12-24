@@ -17,13 +17,14 @@ Expand the MCP tool surface from seven tools to **eight tools by default** (addi
 ### Guardrails
 
 1. **Opt-in `exec_container` (S1):** Disabled by default (`ENABLE_EXEC=false`). The tool is only registered on the MCP server when `ENABLE_EXEC=true`.
-2. **Host-escape refusal on `exec_container` (S2):** Even when enabled, `exec_container` inspects the target container and refuses with `ErrContainerDenied` if it is `--privileged`, has any `CapAdd`, shares the host `PID`/`IPC`/`network` namespace, or mounts `/`, `/var/run`, `/run`, `*/docker.sock`, or `*/containerd.sock`.
+2. **Host-escape refusal on `exec_container` (S2):** Even when enabled, `exec_container` inspects the target container and refuses with `ErrContainerDenied` if it is `--privileged`, has any `CapAdd`, shares host `PID`/`IPC`/`network`/`UTS`/`cgroup`/`user` namespaces, shares another container's `PID`/`IPC`/`network` namespace (`container:<other>`), exposes host `Devices` or `DeviceRequests`, or has a bind mount of `/`, `/var/run`, `/run`, `/etc`, `/run/docker*`, `/var/run/docker*`, `/var/lib/docker*`, `/run/podman*`, `/run/crio*`, or any `*.sock` path. (Named volumes under `/var/lib/docker/volumes/...` and ordinary app bind mounts such as `/srv/app` remain allowed.)
 3. **Hardened `run_container` defaults (S5, S6, S7):**
    - Never exposes `--privileged`, host bind mounts, capabilities, or host namespaces.
-   - Sets `SecurityOpt: ["no-new-privileges:true"]`, `PidsLimit: 1024`, and `Memory: 2 GiB`.
+   - Sets `SecurityOpt: ["no-new-privileges:true"]`, `PidsLimit: 1024`, `Memory: 2 GiB`, `NanoCPUs: 2_000_000_000` (2 CPUs), and `LogConfig: json-file` (`max-size=10m`, `max-file=3`).
+   - Bounds aggregate concurrent `run_container` calls via an in-flight semaphore (max 4 concurrent creations, returning `ErrContainerBusy` when full).
    - Port mappings default host IP to `127.0.0.1`; exposing wider interfaces requires an explicit IP (e.g. `0.0.0.0:8080:80`).
    - Tags created containers with `io.github.rocha-marcosm.container-lifecycle.created-by=run_container`.
-   - Enforces the deny list and in-flight lock on `name`, and cleans up the container with an uncanceled context if `ContainerStart` fails.
+   - Enforces the deny list (including `DeniedCreationName` to block `>=12`-char hex names shadowing a denied/self container ID) and in-flight lock on `name`, and cleans up the container with an uncanceled context if `ContainerStart` fails.
 4. **Exec bounds & auditability (S3, S4, S9):**
    - Non-TTY, not `--privileged` (runs as the container's default user).
    - Output capped at `64 KiB` per stream (`stdout` and `stderr` separately) with `stdout_truncated` / `stderr_truncated` indicators.

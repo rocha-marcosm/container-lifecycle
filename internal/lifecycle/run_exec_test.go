@@ -139,6 +139,12 @@ func TestRunContainerSuccessAndGuardrailDefaults(t *testing.T) {
 	if cc.HostConfig.Resources.Memory != 2<<30 {
 		t.Errorf("Memory = %d, want %d", cc.HostConfig.Resources.Memory, int64(2<<30))
 	}
+	if cc.HostConfig.Resources.NanoCPUs != 2_000_000_000 {
+		t.Errorf("NanoCPUs = %d, want 2000000000", cc.HostConfig.Resources.NanoCPUs)
+	}
+	if cc.HostConfig.LogConfig.Type != "json-file" || cc.HostConfig.LogConfig.Config["max-size"] != "10m" || cc.HostConfig.LogConfig.Config["max-file"] != "3" {
+		t.Errorf("LogConfig = %+v, want json-file max-size=10m max-file=3", cc.HostConfig.LogConfig)
+	}
 	if cc.HostConfig.RestartPolicy.Name != container.RestartPolicyUnlessStopped {
 		t.Errorf("restart policy = %q, want unless-stopped", cc.HostConfig.RestartPolicy.Name)
 	}
@@ -186,15 +192,22 @@ func TestRunContainerValidationAndErrorPaths(t *testing.T) {
 		t.Errorf("invalid args reached docker: creates=%d pulls=%d", len(f.createCalls), len(f.pullRefs))
 	}
 
-	// Deny-listed name rejected with ErrContainerDenied.
+	// Deny-listed name (exact and >=12-char hex ID prefix of denied/self full ID) rejected.
 	buf := &lockedBuffer{}
-	svc = lifecycle.NewService(f, []string{"nginx-proxy"}, "", lifecycle.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))))
+	svc = lifecycle.NewService(f, []string{"nginx-proxy"}, fullID, lifecycle.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))))
 	if _, err := svc.RunContainer(ctx, lifecycle.RunOptions{Image: "nginx", Name: "nginx-proxy"}); !errors.Is(err, lifecycle.ErrContainerDenied) {
 		t.Errorf("denied name err = %v, want ErrContainerDenied", err)
 	}
+	if _, err := svc.RunContainer(ctx, lifecycle.RunOptions{Image: "nginx", Name: fullID[:12]}); !errors.Is(err, lifecycle.ErrContainerDenied) {
+		t.Errorf("denied short-ID creation name err = %v, want ErrContainerDenied", err)
+	}
+	// Ordinary non-matching name is allowed.
+	if _, err := svc.RunContainer(ctx, lifecycle.RunOptions{Image: "nginx", Name: "web-1"}); err != nil {
+		t.Errorf("ordinary name web-1 unexpectedly failed: %v", err)
+	}
 	recs := buf.lines()
-	if len(recs) != 1 || recs[0]["outcome"] != "denied" || recs[0]["image"] != "nginx" {
-		t.Errorf("denied audit = %v", recs)
+	if len(recs) < 2 || recs[0]["outcome"] != "denied" || recs[0]["image"] != "nginx" || recs[1]["outcome"] != "denied" {
+		t.Errorf("denied audits = %v", recs)
 	}
 
 	// Pull failure stops before create.
@@ -235,6 +248,36 @@ func TestRunContainerValidationAndErrorPaths(t *testing.T) {
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatalf("first run: %v", err)
+	}
+
+	// Aggregate concurrent creation cap (unnamed containers still bounded).
+	const capSlots = 4
+	semEntered := make(chan struct{}, capSlots)
+	semRelease := make(chan struct{})
+	fSem := &runExecFake{createHook: func() { semEntered <- struct{}{}; <-semRelease }}
+	svcSem := lifecycle.NewService(fSem, nil, "")
+	semDone := make(chan error, capSlots)
+	for i := 0; i < capSlots; i++ {
+		go func() {
+			_, err := svcSem.RunContainer(ctx, lifecycle.RunOptions{Image: "alpine"})
+			semDone <- err
+		}()
+	}
+	for i := 0; i < capSlots; i++ {
+		select {
+		case <-semEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("slot %d never reached create", i)
+		}
+	}
+	if _, err := svcSem.RunContainer(ctx, lifecycle.RunOptions{Image: "alpine"}); !errors.Is(err, lifecycle.ErrContainerBusy) {
+		t.Errorf("5th concurrent unnamed run err = %v, want ErrContainerBusy", err)
+	}
+	close(semRelease)
+	for i := 0; i < capSlots; i++ {
+		if err := <-semDone; err != nil {
+			t.Fatalf("slot %d run: %v", i, err)
+		}
 	}
 }
 
@@ -365,6 +408,70 @@ func TestExecContainerHostEscapeGuardrails(t *testing.T) {
 			wantSubst: "network",
 		},
 		{
+			name: "UTSMode host",
+			mutate: func(ins *container.InspectResponse) {
+				ins.HostConfig = &container.HostConfig{UTSMode: "host"}
+			},
+			wantDeny:  true,
+			wantSubst: "UTS",
+		},
+		{
+			name: "CgroupnsMode host",
+			mutate: func(ins *container.InspectResponse) {
+				ins.HostConfig = &container.HostConfig{CgroupnsMode: "host"}
+			},
+			wantDeny:  true,
+			wantSubst: "cgroup",
+		},
+		{
+			name: "UsernsMode host",
+			mutate: func(ins *container.InspectResponse) {
+				ins.HostConfig = &container.HostConfig{UsernsMode: "host"}
+			},
+			wantDeny:  true,
+			wantSubst: "user",
+		},
+		{
+			name: "PidMode container",
+			mutate: func(ins *container.InspectResponse) {
+				ins.HostConfig = &container.HostConfig{PidMode: "container:other"}
+			},
+			wantDeny:  true,
+			wantSubst: "another container's namespace",
+		},
+		{
+			name: "IpcMode container",
+			mutate: func(ins *container.InspectResponse) {
+				ins.HostConfig = &container.HostConfig{IpcMode: "container:other"}
+			},
+			wantDeny:  true,
+			wantSubst: "another container's namespace",
+		},
+		{
+			name: "NetworkMode container",
+			mutate: func(ins *container.InspectResponse) {
+				ins.HostConfig = &container.HostConfig{NetworkMode: "container:vpn"}
+			},
+			wantDeny:  true,
+			wantSubst: "another container's namespace",
+		},
+		{
+			name: "host Devices",
+			mutate: func(ins *container.InspectResponse) {
+				ins.HostConfig = &container.HostConfig{Resources: container.Resources{Devices: []container.DeviceMapping{{PathOnHost: "/dev/kvm"}}}}
+			},
+			wantDeny:  true,
+			wantSubst: "devices",
+		},
+		{
+			name: "host DeviceRequests",
+			mutate: func(ins *container.InspectResponse) {
+				ins.HostConfig = &container.HostConfig{Resources: container.Resources{DeviceRequests: []container.DeviceRequest{{Driver: "nvidia"}}}}
+			},
+			wantDeny:  true,
+			wantSubst: "devices",
+		},
+		{
 			name: "docker.sock bind",
 			mutate: func(ins *container.InspectResponse) {
 				ins.Mounts = []container.MountPoint{{Type: mount.TypeBind, Source: "/var/run/docker.sock", Destination: "/var/run/docker.sock"}}
@@ -379,6 +486,46 @@ func TestExecContainerHostEscapeGuardrails(t *testing.T) {
 			},
 			wantDeny:  true,
 			wantSubst: "containerd.sock",
+		},
+		{
+			name: "podman.sock bind",
+			mutate: func(ins *container.InspectResponse) {
+				ins.Mounts = []container.MountPoint{{Type: mount.TypeBind, Source: "/run/podman/podman.sock", Destination: "/sock"}}
+			},
+			wantDeny:  true,
+			wantSubst: "podman.sock",
+		},
+		{
+			name: "run/docker dir bind",
+			mutate: func(ins *container.InspectResponse) {
+				ins.Mounts = []container.MountPoint{{Type: mount.TypeBind, Source: "/run/docker", Destination: "/d"}}
+			},
+			wantDeny:  true,
+			wantSubst: "/run/docker",
+		},
+		{
+			name: "var/run/docker dir bind",
+			mutate: func(ins *container.InspectResponse) {
+				ins.Mounts = []container.MountPoint{{Type: mount.TypeBind, Source: "/var/run/docker/sub", Destination: "/d"}}
+			},
+			wantDeny:  true,
+			wantSubst: "/var/run/docker",
+		},
+		{
+			name: "var/lib/docker bind",
+			mutate: func(ins *container.InspectResponse) {
+				ins.Mounts = []container.MountPoint{{Type: mount.TypeBind, Source: "/var/lib/docker", Destination: "/d"}}
+			},
+			wantDeny:  true,
+			wantSubst: "/var/lib/docker",
+		},
+		{
+			name: "host etc bind",
+			mutate: func(ins *container.InspectResponse) {
+				ins.Mounts = []container.MountPoint{{Type: mount.TypeBind, Source: "/etc", Destination: "/host-etc"}}
+			},
+			wantDeny:  true,
+			wantSubst: "/etc",
 		},
 		{
 			name: "host root bind",
@@ -403,6 +550,20 @@ func TestExecContainerHostEscapeGuardrails(t *testing.T) {
 			},
 			wantDeny:  true,
 			wantSubst: "/run",
+		},
+		{
+			name: "named volume under /var/lib/docker/volumes allowed",
+			mutate: func(ins *container.InspectResponse) {
+				ins.Mounts = []container.MountPoint{{Type: mount.TypeVolume, Name: "app-data", Source: "/var/lib/docker/volumes/app-data/_data", Destination: "/data"}}
+			},
+			wantDeny: false,
+		},
+		{
+			name: "ordinary app bind mount allowed",
+			mutate: func(ins *container.InspectResponse) {
+				ins.Mounts = []container.MountPoint{{Type: mount.TypeBind, Source: "/srv/app/config", Destination: "/app/config"}}
+			},
+			wantDeny: false,
 		},
 	}
 

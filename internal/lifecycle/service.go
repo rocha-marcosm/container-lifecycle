@@ -21,6 +21,7 @@ type Service struct {
 	docker  DockerClient
 	matcher Matcher
 	locks   *LockSet
+	runSem  chan struct{}
 	logger  *slog.Logger
 
 	// update state (ticket #4)
@@ -68,6 +69,7 @@ func NewService(docker DockerClient, denyList []string, selfID string, opts ...O
 		docker:          docker,
 		matcher:         NewMatcher(denyList, selfID),
 		locks:           NewLockSet(),
+		runSem:          make(chan struct{}, defaultMaxConcurrentRuns),
 		logger:          slog.Default(),
 		stabilityWindow: 10 * time.Second,
 		healthPoll:      time.Second,
