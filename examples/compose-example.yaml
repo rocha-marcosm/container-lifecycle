@@ -1,0 +1,21 @@
+services:
+  container-lifecycle:
+    image: ghcr.io/rocha-marcosm/container-lifecycle:latest
+    # The image defaults to USER 1001:1001; group_add grants access to the host docker.sock GID.
+    group_add:
+      - "${DOCKER_GID:?set DOCKER_GID in .env (from: stat -c '%g' /var/run/docker.sock)}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      # :ro prevents modifying or unlinking the socket node; Docker API calls remain read-write.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      AUTH_TOKEN: "${AUTH_TOKEN:?set AUTH_TOKEN in .env (generate: openssl rand -hex 32)}"
+      # Comma-separated names or IDs of critical containers (reverse proxy, database, VPN, log viewer).
+      DENY_LIST: ""
+    restart: unless-stopped

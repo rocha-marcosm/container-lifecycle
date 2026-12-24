@@ -18,13 +18,14 @@ A multi-arch (`linux/amd64`, `linux/arm64`) Go 1.25 MCP server, single static bi
 
 ```bash
 docker run -d --name container-lifecycle \
+  --group-add "$(stat -c '%g' /var/run/docker.sock)" \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -p 127.0.0.1:8080:8080 \
   -e AUTH_TOKEN="$(openssl rand -hex 32)" \
   ghcr.io/rocha-marcosm/container-lifecycle:latest
 ```
 
-The image runs as **root by default** so `/var/run/docker.sock` works out of the box without host-specific group configuration. If you prefer a non-root setup, add `--group-add <docker-gid>` (see `getent group docker` on the host) and run with an explicit matching user; this is optional.
+The image runs as non-root `1001:1001` by default (`USER 1001:1001` in `Dockerfile`). Pass `--group-add` with the numeric group ID of `/var/run/docker.sock` so the container can open the socket. For a Compose setup with a read-only root filesystem and dropped Linux capabilities, see [Hardened deployment](#hardened-deployment).
 
 ### compose.yaml
 
@@ -32,6 +33,8 @@ The image runs as **root by default** so `/var/run/docker.sock` works out of the
 services:
   container-lifecycle:
     image: ghcr.io/rocha-marcosm/container-lifecycle:latest
+    group_add:
+      - "${DOCKER_GID:?set DOCKER_GID in .env — from: stat -c '%g' /var/run/docker.sock}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     ports:
@@ -46,6 +49,44 @@ Endpoints:
 
 - `POST /mcp` — Streamable HTTP MCP endpoint (stateless)
 - `GET /healthz` — process liveness, always `200 OK` (never pings Docker)
+
+### Hardened deployment
+
+Use [`examples/compose-example.yaml`](examples/compose-example.yaml) to reduce the blast radius inside the container:
+
+- The image sets `USER 1001:1001` so the process runs as a non-root user and group without extra Compose fields.
+- `group_add` grants access to `/var/run/docker.sock` through the host `docker` group ID.
+- `read_only: true` mounts the container root filesystem read-only.
+- `cap_drop: [ALL]` removes all Linux capabilities from the container process.
+- `security_opt: [no-new-privileges:true]` blocks privilege escalation inside the container.
+- `/var/run/docker.sock:/var/run/docker.sock:ro` prevents modifying or unlinking the socket node inside the container; Docker API calls remain read-write.
+
+Linux checks numeric group ownership on the host socket file (`/var/run/docker.sock`). A fixed container GID such as `1001` cannot open the socket unless the host socket group matches that GID or you add the host `docker` group ID with `group_add`.
+
+Access to `/var/run/docker.sock` remains root-equivalent on the host even when the container runs as UID `1001`. These settings limit what an attacker can modify inside the container process.
+
+To deploy the hardened Compose file on a Docker host:
+
+1. Find the numeric group ID of `/var/run/docker.sock`:
+
+   ```bash
+   stat -c '%g' /var/run/docker.sock
+   ```
+
+2. Set `DOCKER_GID` and `AUTH_TOKEN` in a `.env` file next to `compose.yaml`:
+
+   ```bash
+   DOCKER_GID=<gid-from-step-1>
+   AUTH_TOKEN=<output-of-openssl-rand-hex-32>
+   ```
+
+3. Copy [`examples/compose-example.yaml`](examples/compose-example.yaml) to `compose.yaml`, set `DENY_LIST` for critical containers, and start the stack:
+
+   ```bash
+   docker compose up -d
+   ```
+
+On hosts where `/var/run/docker.sock` is owned by `0:0` with mode `660` (for example some NAS appliances without a `docker` group), set `DOCKER_GID=0`.
 
 ## Configuration
 
