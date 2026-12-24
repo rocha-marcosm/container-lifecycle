@@ -168,7 +168,7 @@ Pull requests, pushes to `main`, `v*` tags, and manual `workflow_dispatch` runs 
 
 Superseded PR CI runs are cancelled automatically; `main`, `v*` tag, and `workflow_dispatch` runs are never cancelled. BuildKit GHA caches are read-only on PRs and written (`mode=max`) only on `main`, `v*` tags, and `workflow_dispatch`.
 
-In addition, `.github/workflows/robin.yml` runs [Robin](https://github.com/antongulin/robin) AI PR review in advisor-only comment mode (`request-changes: false`, `fail-on-high: false`) on non-fork PRs and on `/review`, `/robin`, `/summary`, or `/help` comments from repository maintainers/collaborators. Bot PRs are skipped automatically (`bot-review-policy: none`).
+In addition, `.github/workflows/robin.yml` runs [Robin](https://github.com/antongulin/robin) AI PR review in advisor-only, diff-only comment mode (`agent-mode: "off"`, `request-changes: false`, `fail-on-high: false`) on non-fork PRs and on `/review`, `/robin`, `/summary`, or `/help` comments from repository maintainers/collaborators. Bot PRs are skipped automatically (`bot-review-policy: none`).
 
 ### Required organization secrets
 

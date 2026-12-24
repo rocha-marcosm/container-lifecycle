@@ -35,7 +35,7 @@ jobs:
       group: robin-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.workflow }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     steps:
       - name: Robin
         uses: antongulin/robin@113e91b5fa1f645839284b8c613743c6a7bf6bd8 # v2.13.7
@@ -44,7 +44,7 @@ jobs:
           llm-api-key: ${{ secrets.OPENROUTER_API_KEY }}
           llm-base-url: https://openrouter.ai/api/v1
           model: openrouter/free
-          agent-mode: auto
+          agent-mode: "off"
           bot-review-policy: none
           request-changes: "false"
           fail-on-high: "false"
