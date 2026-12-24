@@ -18,14 +18,14 @@ A multi-arch (`linux/amd64`, `linux/arm64`) Go 1.25 MCP server, single static bi
 
 ```bash
 docker run -d --name container-lifecycle \
-  --group-add "$(getent group docker | cut -d: -f3)" \
+  --group-add "$(stat -c '%g' /var/run/docker.sock)" \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -p 127.0.0.1:8080:8080 \
   -e AUTH_TOKEN="$(openssl rand -hex 32)" \
   ghcr.io/rocha-marcosm/container-lifecycle:latest
 ```
 
-The image runs as non-root `1001:1001` by default (`USER 1001:1001` in `Dockerfile`). Pass `--group-add` with the host `docker` group ID so the container can open `/var/run/docker.sock`. For a Compose setup with a read-only root filesystem and dropped Linux capabilities, see [Hardened deployment](#hardened-deployment).
+The image runs as non-root `1001:1001` by default (`USER 1001:1001` in `Dockerfile`). Pass `--group-add` with the numeric group ID of `/var/run/docker.sock` so the container can open the socket. For a Compose setup with a read-only root filesystem and dropped Linux capabilities, see [Hardened deployment](#hardened-deployment).
 
 ### compose.yaml
 
@@ -34,7 +34,7 @@ services:
   container-lifecycle:
     image: ghcr.io/rocha-marcosm/container-lifecycle:latest
     group_add:
-      - "${DOCKER_GID:?set DOCKER_GID in .env — from: getent group docker | cut -d: -f3}"
+      - "${DOCKER_GID:?set DOCKER_GID in .env — from: stat -c '%g' /var/run/docker.sock}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     ports:
@@ -66,10 +66,10 @@ Access to `/var/run/docker.sock` remains root-equivalent on the host even when t
 
 To deploy the hardened Compose file on a Docker host:
 
-1. Find the numeric ID of the host `docker` group:
+1. Find the numeric group ID of `/var/run/docker.sock`:
 
    ```bash
-   getent group docker | cut -d: -f3
+   stat -c '%g' /var/run/docker.sock
    ```
 
 2. Set `DOCKER_GID` and `AUTH_TOKEN` in a `.env` file next to `compose.yaml`:
@@ -85,7 +85,7 @@ To deploy the hardened Compose file on a Docker host:
    docker compose up -d
    ```
 
-If your host runs Docker with a different socket group, replace `DOCKER_GID` with the group ID reported by `stat -c '%g' /var/run/docker.sock`.
+On hosts where `/var/run/docker.sock` is owned by `0:0` with mode `660` (for example some NAS appliances without a `docker` group), set `DOCKER_GID=0`.
 
 ## Configuration
 
