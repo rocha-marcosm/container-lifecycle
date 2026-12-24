@@ -60,6 +60,9 @@ func run() int {
 	} else {
 		logger.Info("self container detected", "self_id", selfID)
 	}
+	if len(cfg.DenyList) == 0 {
+		logger.Warn("DENY_LIST is empty: only self-protection is active; consider listing critical infrastructure containers (reverse proxies, databases, VPNs, etc.)")
+	}
 	svc := lifecycle.NewService(docker, cfg.DenyList, selfID, lifecycle.WithLogger(logger))
 	handler, err := server.NewHandler(svc, server.Config{
 		AuthToken: cfg.AuthToken, AllowedOrigins: cfg.AllowedOrigins, Logger: logger,

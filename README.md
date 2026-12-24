@@ -38,7 +38,7 @@ services:
       - "127.0.0.1:8080:8080"
     environment:
       AUTH_TOKEN: "${AUTH_TOKEN:?set AUTH_TOKEN in .env — generate: openssl rand -hex 32}"
-      DENY_LIST: ""             # optional comma-separated names/IDs to protect
+      DENY_LIST: ""             # strongly recommended: comma-separated critical infra names/IDs (e.g. reverse proxy, DB, VPN, log viewer)
     restart: unless-stopped
 ```
 
