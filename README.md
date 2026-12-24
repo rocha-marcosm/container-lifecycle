@@ -2,7 +2,7 @@
 
 MCP server that exposes container lifecycle actions — start, stop, restart, remove, update, run, and exec — to code agents.
 
-A multi-arch (`linux/amd64`, `linux/arm64`) Go 1.25 MCP server, single static binary (`CGO_ENABLED=0`) on `gcr.io/distroless/static-debian12`, running on a Docker host with `/var/run/docker.sock` mounted. Stateless Streamable HTTP at `/mcp` plus `/healthz`, eight guardrailed tools by default (nine with opt-in `ENABLE_EXEC=true`) for trusted LAN agents.
+A multi-arch (`linux/amd64`, `linux/arm64`) Go 1.27 MCP server, single static binary (`CGO_ENABLED=0`) on `gcr.io/distroless/static-debian12`, running on a Docker host with `/var/run/docker.sock` mounted. Stateless Streamable HTTP at `/mcp` plus `/healthz`, eight guardrailed tools by default (nine with opt-in `ENABLE_EXEC=true`) for trusted LAN agents.
 
 ## ⚠️ Trust model — read this first
 
