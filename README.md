@@ -59,6 +59,7 @@ Use [`examples/compose.hardened.yaml`](examples/compose.hardened.yaml) to reduce
 - `read_only: true` mounts the container root filesystem read-only.
 - `cap_drop: [ALL]` removes all Linux capabilities from the container process.
 - `security_opt: [no-new-privileges:true]` blocks privilege escalation inside the container.
+- `/var/run/docker.sock:/var/run/docker.sock:ro` prevents modifying or unlinking the socket node inside the container; Docker API calls remain read-write.
 
 Linux checks numeric group ownership on the host socket file (`/var/run/docker.sock`). A fixed container GID such as `1001` cannot open the socket unless the host socket group matches that GID or you add the host `docker` group ID with `group_add`.
 
