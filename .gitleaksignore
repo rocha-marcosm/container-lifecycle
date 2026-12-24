@@ -1,0 +1,3 @@
+# False positive: documentation placeholder token in local smoke-test example
+809047c16d699817cd1f05a13cf92582d6c2342f:AGENTS.md:curl-auth-header:40
+AGENTS.md:curl-auth-header:40
