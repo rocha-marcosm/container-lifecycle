@@ -99,12 +99,12 @@ func parseRestartPolicy(raw string) (container.RestartPolicy, error) {
 	}
 }
 
-func parsePorts(specs []string) (network.PortSet, network.PortMap, error) {
+func parsePorts(specs []string) (exposed network.PortSet, bindings network.PortMap, err error) {
 	if len(specs) == 0 {
 		return nil, nil, nil
 	}
-	exposed := network.PortSet{}
-	bindings := network.PortMap{}
+	exposed = network.PortSet{}
+	bindings = network.PortMap{}
 	for _, raw := range specs {
 		s := strings.TrimSpace(raw)
 		idx := strings.LastIndex(s, ":")
@@ -334,7 +334,7 @@ func (s *Service) ExecContainer(ctx context.Context, opts ExecOptions) (ExecResu
 		return ExecResult{}, err
 	}
 
-	return runMutation(s, ctx, "exec_container", opts.Container, func(ins container.InspectResponse, r resolvedTarget) (ExecResult, error) {
+	return runMutation(ctx, s, "exec_container", opts.Container, func(ins container.InspectResponse, r resolvedTarget) (ExecResult, error) {
 		if reason := hostEscapeReason(ins); reason != "" {
 			return ExecResult{}, fmt.Errorf("%w: %s (%s)", ErrContainerDenied, r.name, reason)
 		}

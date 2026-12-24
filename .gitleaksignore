@@ -1,0 +1,5 @@
+# False positive: documentation and smoke-test placeholder token (`smoke-test-token`)
+809047c16d699817cd1f05a13cf92582d6c2342f:AGENTS.md:curl-auth-header:40
+361df06b7aa0666e8ffaae8f6a73b06e459ef488:.github/workflows/ci.yml:curl-auth-header:162
+AGENTS.md:curl-auth-header:49
+.github/workflows/ci.yml:curl-auth-header:164

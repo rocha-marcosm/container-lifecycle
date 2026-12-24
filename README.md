@@ -152,6 +152,31 @@ Liveness probe (also the image `HEALTHCHECK`):
 ./container-lifecycle -healthcheck   # exits 0/1 against LISTEN_ADDR /healthz
 ```
 
+## CI
+
+Pull requests, pushes to `main`, `v*` tags, and manual `workflow_dispatch` runs execute the following GitHub Actions checks (`.github/workflows/ci.yml`):
+
+| Job | Scope | Purpose |
+|---|---|---|
+| `test` | All events | `go vet ./...` and `CGO_ENABLED=1 go test -race ./...` |
+| `lint` | All events | `gofmt -l .` and `golangci-lint` (`v2.16.0`) |
+| `docker-lint` | All events | `hadolint` on `Dockerfile` (`failure-threshold: warning`) |
+| `gitleaks` | Non-fork PRs, `main`, tags, manual | Secret scanning via `gitleaks-action` v3 (skipped on external fork PRs) |
+| `smoke-test` | All events | Native `linux/amd64` build (`scope=amd64` BuildKit GHA cache) verifying missing-`AUTH_TOKEN` fail-fast, user `1001:1001`, `/healthz` `200 ok`, `-healthcheck` exit `0`, unauthenticated `/mcp` `401`, and `initialize` `serverInfo.version` matching `internal/server/server.go` |
+| `build-check` | Pull requests only | Multi-arch (`linux/amd64,linux/arm64`) build with `push: false` (`scope=multi-arch` cache, read-only), gated on all check jobs (still runs on fork PRs when `gitleaks` is skipped) |
+| `publish` | `main`, `v*` tags, manual | Multi-arch build and push to GHCR (`scope=multi-arch` cache with `mode=max` write), gated on all check jobs |
+
+Superseded PR CI runs are cancelled automatically; `main`, `v*` tag, and `workflow_dispatch` runs are never cancelled. BuildKit GHA caches are read-only on PRs and written (`mode=max`) only on `main`, `v*` tags, and `workflow_dispatch`.
+
+In addition, `.github/workflows/robin.yml` runs [Robin](https://github.com/antongulin/robin) AI PR review in advisor-only, diff-only comment mode (`agent-mode: "off"`, `request-changes: false`, `fail-on-high: false`) on non-fork PRs and on `/review`, `/robin`, `/summary`, or `/help` comments from repository maintainers/collaborators. Bot PRs are skipped automatically (`bot-review-policy: none`).
+
+### Required organization secrets
+
+Configure these secrets at the repository or organization level:
+
+- `OPENROUTER_API_KEY` — API key for Robin AI PR review (`.github/workflows/robin.yml`, calling OpenRouter with `model: openrouter/free`).
+- `GITLEAKS_LICENSE` — License key for `gitleaks/gitleaks-action` on organization repositories (`.github/workflows/ci.yml`). Not required for personal accounts.
+
 ## Non-goals
 
 Logs/stats/file tools; image/volume/network management; modifying compose files on disk; scheduled updates, webhooks, SSE progress, rollback-history DB, orphan-backup scanners, multi-host/Swarm.
