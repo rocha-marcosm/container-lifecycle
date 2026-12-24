@@ -70,8 +70,6 @@ type execIn struct {
 	Container      string   `json:"container" jsonschema:"running container ID or name"`
 	Cmd            []string `json:"cmd" jsonschema:"non-empty command and arguments to execute"`
 	WorkingDir     string   `json:"working_dir,omitempty" jsonschema:"optional working directory inside the container"`
-	User           string   `json:"user,omitempty" jsonschema:"optional user (name or UID[:GID]) to run as"`
-	Env            []string `json:"env,omitempty" jsonschema:"optional extra environment variables in KEY=VALUE form"`
 	TimeoutSeconds *int     `json:"timeout_seconds,omitempty" jsonschema:"execution timeout in seconds (default 30, range 1-300)"`
 }
 
@@ -192,8 +190,6 @@ func NewHandler(svc *lifecycle.Service, cfg Config) (http.Handler, error) {
 			Container:      in.Container,
 			Cmd:            in.Cmd,
 			WorkingDir:     in.WorkingDir,
-			User:           in.User,
-			Env:            in.Env,
 			TimeoutSeconds: in.TimeoutSeconds,
 		})
 		return nil, out, err

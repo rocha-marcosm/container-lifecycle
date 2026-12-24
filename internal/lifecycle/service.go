@@ -387,13 +387,19 @@ func (s *Service) StartContainer(ctx context.Context, target string) (MutationRe
 	})
 }
 
-func (s *Service) StopContainer(ctx context.Context, target string, timeoutSeconds *int) (MutationResult, error) {
+func (s *Service) runMutationWithTimeout(ctx context.Context, tool, target string, timeoutSeconds *int, fn func(resolvedTarget, int) (MutationResult, error)) (MutationResult, error) {
 	secs, err := stopTimeoutSeconds(timeoutSeconds)
 	if err != nil {
-		s.audit(time.Now(), "stop_container", target, "", "error")
+		s.audit(time.Now(), tool, target, "", "error")
 		return MutationResult{}, err
 	}
-	return s.runMutation(ctx, "stop_container", target, func(r resolvedTarget) (MutationResult, error) {
+	return s.runMutation(ctx, tool, target, func(r resolvedTarget) (MutationResult, error) {
+		return fn(r, secs)
+	})
+}
+
+func (s *Service) StopContainer(ctx context.Context, target string, timeoutSeconds *int) (MutationResult, error) {
+	return s.runMutationWithTimeout(ctx, "stop_container", target, timeoutSeconds, func(r resolvedTarget, secs int) (MutationResult, error) {
 		if _, err := s.docker.ContainerStop(ctx, r.id, moby.ContainerStopOptions{Timeout: &secs}); err != nil {
 			return MutationResult{}, fmt.Errorf("stop container %q: %w", target, err)
 		}
@@ -402,12 +408,7 @@ func (s *Service) StopContainer(ctx context.Context, target string, timeoutSecon
 }
 
 func (s *Service) RestartContainer(ctx context.Context, target string, timeoutSeconds *int) (MutationResult, error) {
-	secs, err := stopTimeoutSeconds(timeoutSeconds)
-	if err != nil {
-		s.audit(time.Now(), "restart_container", target, "", "error")
-		return MutationResult{}, err
-	}
-	return s.runMutation(ctx, "restart_container", target, func(r resolvedTarget) (MutationResult, error) {
+	return s.runMutationWithTimeout(ctx, "restart_container", target, timeoutSeconds, func(r resolvedTarget, secs int) (MutationResult, error) {
 		if _, err := s.docker.ContainerRestart(ctx, r.id, moby.ContainerRestartOptions{Timeout: &secs}); err != nil {
 			return MutationResult{}, fmt.Errorf("restart container %q: %w", target, err)
 		}

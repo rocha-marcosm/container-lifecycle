@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"bytes"
 	"context"
+	"fmt"
 
 	"github.com/moby/moby/api/pkg/stdcopy"
 	moby "github.com/moby/moby/client"
@@ -12,8 +13,6 @@ import (
 type ExecSpec struct {
 	Cmd        []string
 	WorkingDir string
-	User       string
-	Env        []string
 }
 
 // ExecOutput holds the captured result of a container exec.
@@ -26,9 +25,9 @@ type ExecOutput struct {
 }
 
 // DockerClient is the subset of the moby client the lifecycle service needs.
-// Signatures mirror moby/client v0.6 except ImagePull, which the adapter
-// collapses to a plain error (stream draining and in-stream JSON errors are
-// owned by the adapter via resp.Wait), keeping fakes trivial.
+// Signatures mirror moby/client v0.6 except ImagePull and ContainerExec, which
+// the adapter collapses into high-level calls (owning stream draining,
+// stdcopy demultiplexing, and output capping) to keep fakes trivial.
 type DockerClient interface {
 	ContainerList(ctx context.Context, opts moby.ContainerListOptions) (moby.ContainerListResult, error)
 	ContainerInspect(ctx context.Context, id string, opts moby.ContainerInspectOptions) (moby.ContainerInspectResult, error)
@@ -104,8 +103,6 @@ func (a dockerAdapter) ContainerExec(ctx context.Context, containerID string, sp
 	created, err := a.cli.ExecCreate(ctx, containerID, moby.ExecCreateOptions{
 		Cmd:          spec.Cmd,
 		WorkingDir:   spec.WorkingDir,
-		User:         spec.User,
-		Env:          spec.Env,
 		AttachStdout: true,
 		AttachStderr: true,
 		TTY:          false,
@@ -128,12 +125,7 @@ func (a dockerAdapter) ContainerExec(ctx context.Context, containerID string, sp
 	stderrBuf := &cappedBuffer{limit: maxOutputBytes}
 	_, copyErr := stdcopy.StdCopy(stdoutBuf, stderrBuf, attach.Reader)
 	if ctx.Err() != nil {
-		return ExecOutput{
-			Stdout:          stdoutBuf.String(),
-			Stderr:          stderrBuf.String(),
-			StdoutTruncated: stdoutBuf.truncated,
-			StderrTruncated: stderrBuf.truncated,
-		}, ctx.Err()
+		return ExecOutput{}, ctx.Err()
 	}
 	if copyErr != nil {
 		return ExecOutput{}, copyErr
@@ -142,6 +134,9 @@ func (a dockerAdapter) ContainerExec(ctx context.Context, containerID string, sp
 	inspect, err := a.cli.ExecInspect(ctx, created.ID, moby.ExecInspectOptions{})
 	if err != nil {
 		return ExecOutput{}, err
+	}
+	if inspect.Running {
+		return ExecOutput{}, fmt.Errorf("exec %s still running after stream closed", created.ID)
 	}
 	return ExecOutput{
 		ExitCode:        inspect.ExitCode,
@@ -161,12 +156,6 @@ type cappedBuffer struct {
 }
 
 func (b *cappedBuffer) Write(p []byte) (int, error) {
-	if b.limit <= 0 {
-		if len(p) > 0 {
-			b.truncated = true
-		}
-		return len(p), nil
-	}
 	rem := b.limit - b.buf.Len()
 	if rem <= 0 {
 		if len(p) > 0 {

@@ -26,8 +26,9 @@ type runExecFake struct {
 	execCalls   []execCall
 	execOut     lifecycle.ExecOutput
 	execErr     error
-	execHook    func(ctx context.Context)
-	execHasDead bool
+	execHook        func(ctx context.Context)
+	execHasDeadline bool
+	removeCtxErr    error
 }
 
 type execCall struct {
@@ -58,9 +59,16 @@ func (f *runExecFake) ContainerCreate(_ context.Context, opts moby.ContainerCrea
 	return moby.ContainerCreateResult{ID: id}, nil
 }
 
+func (f *runExecFake) ContainerRemove(ctx context.Context, id string, o moby.ContainerRemoveOptions) (moby.ContainerRemoveResult, error) {
+	f.mu.Lock()
+	f.removeCtxErr = ctx.Err()
+	f.mu.Unlock()
+	return f.fakeDocker.ContainerRemove(ctx, id, o)
+}
+
 func (f *runExecFake) ContainerExec(ctx context.Context, containerID string, spec lifecycle.ExecSpec, maxOutputBytes int) (lifecycle.ExecOutput, error) {
 	f.mu.Lock()
-	_, f.execHasDead = ctx.Deadline()
+	_, f.execHasDeadline = ctx.Deadline()
 	f.execCalls = append(f.execCalls, execCall{id: containerID, spec: spec, maxOutputBytes: maxOutputBytes})
 	out, err, hook := f.execOut, f.execErr, f.execHook
 	f.mu.Unlock()
@@ -161,9 +169,10 @@ func TestRunContainerValidationAndGuardrails(t *testing.T) {
 }
 
 func TestRunContainerCleansUpOnStartFailure(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // simulate canceled caller context during start failure
 	f := &runExecFake{createID: fullID}
-	f.startErr = errors.New("port already allocated")
+	f.startErr = context.Canceled
 	svc := lifecycle.NewService(f, nil, "")
 
 	if _, err := svc.RunContainer(ctx, lifecycle.RunOptions{Image: "nginx", Name: "web"}); err == nil {
@@ -171,6 +180,9 @@ func TestRunContainerCleansUpOnStartFailure(t *testing.T) {
 	}
 	if len(f.removeCalls) != 1 || f.removeCalls[0].id != fullID {
 		t.Errorf("expected cleanup ContainerRemove(%s), got %+v", fullID, f.removeCalls)
+	}
+	if f.removeCtxErr != nil {
+		t.Errorf("cleanup ContainerRemove received canceled ctx: %v", f.removeCtxErr)
 	}
 }
 
@@ -192,8 +204,6 @@ func TestExecContainerSuccess(t *testing.T) {
 		Container:  "web",
 		Cmd:        []string{"sh", "-c", "echo hello"},
 		WorkingDir: "/app",
-		User:       "1000",
-		Env:        []string{"FOO=bar"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -201,7 +211,7 @@ func TestExecContainerSuccess(t *testing.T) {
 	if res.ID != fullID || res.Name != "web" || res.ExitCode != 0 || res.Stdout != "hello\n" || res.Stderr != "warn\n" || !res.StdoutTruncated {
 		t.Errorf("res = %+v", res)
 	}
-	if !f.execHasDead {
+	if !f.execHasDeadline {
 		t.Error("exec context missing deadline")
 	}
 	if len(f.execCalls) != 1 || f.execCalls[0].id != fullID || f.execCalls[0].maxOutputBytes != 64*1024 {

@@ -47,8 +47,6 @@ type ExecOptions struct {
 	Container      string
 	Cmd            []string
 	WorkingDir     string
-	User           string
-	Env            []string
 	TimeoutSeconds *int
 }
 
@@ -204,9 +202,11 @@ func (s *Service) RunContainer(ctx context.Context, opts RunOptions) (RunResult,
 	resolvedID = created.ID
 
 	if _, err := s.docker.ContainerStart(ctx, created.ID, moby.ContainerStartOptions{}); err != nil {
-		// Best-effort cleanup of the newly created container so failed starts
-		// do not leave orphaned created containers behind.
-		_, _ = s.docker.ContainerRemove(ctx, created.ID, moby.ContainerRemoveOptions{Force: false, RemoveVolumes: false})
+		// Best-effort cleanup with a fresh uncanceled context so a canceled
+		// caller ctx does not leave an orphaned created container behind.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		_, _ = s.docker.ContainerRemove(cleanupCtx, created.ID, moby.ContainerRemoveOptions{Force: false, RemoveVolumes: false})
+		cancel()
 		return RunResult{}, fmt.Errorf("start created container %q: %w", created.ID, err)
 	}
 
@@ -256,8 +256,6 @@ func (s *Service) ExecContainer(ctx context.Context, opts ExecOptions) (ExecResu
 	out, err := s.docker.ContainerExec(execCtx, r.id, ExecSpec{
 		Cmd:        opts.Cmd,
 		WorkingDir: opts.WorkingDir,
-		User:       opts.User,
-		Env:        opts.Env,
 	}, maxExecOutputBytes)
 	if err != nil {
 		return ExecResult{}, fmt.Errorf("exec in container %q: %w", r.name, err)
