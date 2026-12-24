@@ -18,7 +18,7 @@ Never push — branch, `main`, or tag — until the exact tree being pushed pass
 
 Do not assume a host Go or linter toolchain exists. Validate with the same builder image the `Dockerfile` uses: take the `golang:` ref (tag + digest) from line 1 of `Dockerfile` at run time — do not hardcode a digest here, it will rot on the next Dependabot bump.
 
-1. Format, vet, and race-test (mirrors the CI `test` job):
+1. Format, vet, and race-test (mirrors `gofmt` from `lint` and the CI `test` job):
 
    ```sh
    docker run --rm -v "$PWD:/src" -w /src -e CGO_ENABLED=1 <builder-image> sh -c \
@@ -45,7 +45,7 @@ Do not assume a host Go or linter toolchain exists. Validate with the same build
 4. Smoke-test the built image. `AUTH_TOKEN` is required because the default `LISTEN_ADDR` (`:8080`) is non-loopback inside the container:
 
    ```sh
-   docker run -d --rm --name cl-smoke -e AUTH_TOKEN=smoke-test-token -p 18080:8080 container-lifecycle:local
+   docker run -d --rm --name cl-smoke -e AUTH_TOKEN=smoke-test-token -p 127.0.0.1:18080:8080 container-lifecycle:local
    curl -s http://127.0.0.1:18080/healthz   # expect: ok (HTTP 200)
    curl -s -X POST http://127.0.0.1:18080/mcp \
      -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \

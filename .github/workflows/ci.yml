@@ -142,11 +142,13 @@ jobs:
           docker exec "$CONTAINER" /container-lifecycle -healthcheck
           echo "PASS: -healthcheck exited 0"
 
+          init_payload='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}'
+
           echo "5. Unauthenticated POST /mcp must return HTTP 401"
           unauth_code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/mcp \
             -H 'Content-Type: application/json' \
             -H 'Accept: application/json, text/event-stream' \
-            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}')"
+            -d "$init_payload")"
           if [ "$unauth_code" != "401" ]; then
             echo "FAIL: unauthenticated /mcp returned HTTP $unauth_code, expected 401"
             exit 1
@@ -163,7 +165,7 @@ jobs:
             -H 'Content-Type: application/json' \
             -H 'Accept: application/json, text/event-stream' \
             -H 'Authorization: Bearer smoke-test-token' \
-            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}')"
+            -d "$init_payload")"
           actual_version="$(printf '%s' "$init_resp" | python3 -c '
           import json, sys
           raw = sys.stdin.read()
