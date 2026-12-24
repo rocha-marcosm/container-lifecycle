@@ -53,6 +53,9 @@ func (s *inspectStub) ImageInspect(context.Context, string) (moby.ImageInspectRe
 func (s *inspectStub) NetworkConnect(context.Context, string, moby.NetworkConnectOptions) (moby.NetworkConnectResult, error) {
 	return moby.NetworkConnectResult{}, errors.New("unused")
 }
+func (s *inspectStub) ContainerExec(context.Context, string, ExecSpec, int) (ExecOutput, error) {
+	return ExecOutput{}, errors.New("unused")
+}
 
 const (
 	internalFullID = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"

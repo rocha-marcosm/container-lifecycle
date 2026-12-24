@@ -1,16 +1,17 @@
 # container-lifecycle
 
-MCP server that exposes container lifecycle actions — start, stop, restart, remove, and update — to code agents.
+MCP server that exposes container lifecycle actions — start, stop, restart, remove, update, run, and exec — to code agents.
 
-A multi-arch (`linux/amd64`, `linux/arm64`) Go 1.25 MCP server, single static binary (`CGO_ENABLED=0`) on `gcr.io/distroless/static-debian12`, running on a Docker host with `/var/run/docker.sock` mounted. Stateless Streamable HTTP at `/mcp` plus `/healthz`, exactly seven tools for trusted LAN agents.
+A multi-arch (`linux/amd64`, `linux/arm64`) Go 1.25 MCP server, single static binary (`CGO_ENABLED=0`) on `gcr.io/distroless/static-debian12`, running on a Docker host with `/var/run/docker.sock` mounted. Stateless Streamable HTTP at `/mcp` plus `/healthz`, eight guardrailed tools by default (nine with opt-in `ENABLE_EXEC=true`) for trusted LAN agents.
 
 ## ⚠️ Trust model — read this first
 
-**`docker.sock` access is root-equivalent on the host.** Anyone who can call this server's mutating tools can start, stop, remove, and recreate containers (including pulling arbitrary images). This server is a **guardrailed tool surface for trusted LAN agents, not a security boundary**:
+**`docker.sock` access is root-equivalent on the host.** Anyone who can call this server's mutating tools can start, stop, remove, create, and recreate containers (including pulling arbitrary images, which can fill host disk space via `update_container` or `run_container` with `pull: true`). This server is a **guardrailed tool surface for trusted LAN agents, not a security boundary**:
 
 - Run it only on a private/trusted network.
 - The deny list and bearer token are guardrails against accidents (and a compromised agent acting carelessly), not a sandbox. A token is **required** whenever the server binds a non-loopback address — which includes every container deployment, since the in-container bind is `:8080` even when the host port is published on loopback only. Startup refuses otherwise; token-free operation is only possible on a loopback bind (e.g. `LISTEN_ADDR=127.0.0.1:8080 go run ./cmd/container-lifecycle`).
 - Never expose `/mcp` to the internet.
+- `exec_container` (disabled unless `ENABLE_EXEC=true`) can read every environment variable, secret file, and credential inside any container that is not on the deny list. Enabling it removes the env-redaction guarantee of `get_container`. Even when enabled, `exec_container` refuses containers that can escape to the host (`--privileged`, `CapAdd`, host `PID`/`IPC`/`network`/`UTS`/`cgroup`/`user` namespaces, shared `container:*` namespaces, host devices, or bind mounts of `/`, `/var/run`, `/run`, `/etc`, `/run/docker*`, `/var/run/docker*`, `/var/lib/docker*`, `/run/podman*`, `/run/crio*`, or `*.sock`).
 
 ## Quick start
 
@@ -90,7 +91,7 @@ On hosts where `/var/run/docker.sock` is owned by `0:0` with mode `660` (for exa
 
 ## Configuration
 
-All configuration is via environment variables (6 total):
+All configuration is via environment variables (7 total):
 
 | Variable | Default | Description |
 |---|---|---|
@@ -99,15 +100,16 @@ All configuration is via environment variables (6 total):
 | `DENY_LIST` | *(unset)* | Comma-separated container names or IDs (full or ≥12-char prefix) that mutating tools must refuse. Evaluated on every call, so recreated containers with a denied name stay blocked. |
 | `SELF_CONTAINER_ID` | *(auto-detected)* | Explicit override for self-detection. Auto-detection uses the container hostname; if neither resolves, self-protection is inactive (startup `WARN`). An explicit value that cannot be inspected fails startup. |
 | `ALLOWED_ORIGINS` | *(unset)* | Comma-separated trusted `Origin` values (exact, scheme required, e.g. `https://example.com`). |
+| `ENABLE_EXEC` | `false` | Set to `true` to register the opt-in `exec_container` tool. Invalid non-boolean values fail startup. See [Trust model](#️-trust-model--read-this-first). |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Standard Docker SDK env var. |
 
 The server's own container is deny-listed by default (self-protection): mutating calls against it — by name, short ID, or full ID — are refused.
 
-Hardcoded in v1 (not configurable): MCP path `/mcp`, liveness path `/healthz`, default stop timeout `10s`, update stability window `10s`, update healthcheck timeout `120s`.
+Hardcoded defaults (not configurable): MCP path `/mcp`, liveness path `/healthz`, default stop timeout `10s`, update stability window `10s`, update healthcheck timeout `120s`, `run_container` defaults (`no-new-privileges:true`, `PidsLimit: 1024`, `Memory: 2 GiB`, `NanoCPUs: 2 CPUs`, `json-file` log cap `10m × 3`, max 4 concurrent creations, loopback `127.0.0.1` port bind), exec default/max timeout `30s`/`300s`, exec output cap `64 KiB` per stream.
 
-## Tools (exactly seven)
+## Tools (8 default, 9 with `ENABLE_EXEC=true`)
 
-Every tool call emits a structured JSON audit record (`tool`, `target`, `resolved_id`, `outcome`, `duration_ms`). Mutating tools additionally check the deny list and an in-flight lock.
+Every tool call emits a structured JSON audit record (`tool`, `target`, `resolved_id`, `outcome`, `duration_ms`; `run_container` also logs `image` and `exec_container` logs `cmd`; oversized fields are truncated; `env` values are never logged). Mutating tools additionally check the deny list and an in-flight lock.
 
 | Tool | Inputs | Behavior |
 |---|---|---|
@@ -118,6 +120,8 @@ Every tool call emits a structured JSON audit record (`tool`, `target`, `resolve
 | `restart_container` | `container`, `timeout_seconds` (optional, same rules) | → `{status: "restarted", ...}` |
 | `remove_container` | `container`, `force` (bool, default `false`) | Refuses running containers without `force=true`. With force: stop (10s) then remove, **volumes always left untouched** → `{status: "removed", ...}` |
 | `update_container` | `container`, `force` (bool, default `false`) | Synchronous pull → stop/rename backup → recreate preserving config, bind mounts, anonymous volumes and networks → 10s stability + healthcheck → `{status: "updated" \| "already_up_to_date" \| "rolled_back" \| "rollback_failed", id, name, previous_image_id, new_image_id, reason?}`. On failure the backup is renamed back and restarted (`rolled_back`); if that restart fails, `rollback_failed` leaves the backup container intact under its backup name. |
+| `run_container` | `image`, optional `name`, `cmd`, `env`, `ports`, `working_dir`, `restart_policy`, `pull` | Creates and starts a new container with guardrailed defaults (`no-new-privileges:true`, `PidsLimit: 1024`, `Memory: 2 GiB`, `NanoCPUs: 2 CPUs`, `json-file` log cap `10m × 3`, max 4 concurrent creations, no privileged mode/host binds/host namespaces, ownership label `io.github.rocha-marcosm.container-lifecycle.created-by=run_container`). Port mappings default host IP to `127.0.0.1` (pass `0.0.0.0:...` explicitly to expose; `127.0.0.1::80` assigns an ephemeral host port). Rejects deny-listed names (including `>=12`-char hex ID prefixes) and cleans up on start failure → `{status: "running", id, name, image}`. |
+| `exec_container` *(opt-in: `ENABLE_EXEC=true`)* | `container`, `cmd`, optional `working_dir`, `timeout_seconds` (1–300, default 30) | Runs a non-TTY exec (not `--privileged`; runs as the container's default user) inside a running container. Enforces deny list, host-escape refusal, and in-flight lock (holding the lock for up to 300s, which blocks concurrent stop/restart/update/remove on that container). Caps stdout/stderr at 64 KiB each. On timeout the command is detached, not killed; it may continue running inside the container → `{status: "exited" \| "timed_out", id, name, exit_code, timed_out?, stdout, stderr, stdout_truncated?, stderr_truncated?}`. |
 
 Tool failures (deny-list rejection, busy container, running container without `force`, invalid arguments, Docker API errors) return MCP tool errors (`IsError: true`) with an actionable message.
 
@@ -150,7 +154,7 @@ Liveness probe (also the image `HEALTHCHECK`):
 
 ## Non-goals
 
-Logs/stats/`exec`/file tools; image/volume/network management; modifying compose files on disk; scheduled updates, webhooks, SSE progress, rollback-history DB, orphan-backup scanners, multi-host/Swarm.
+Logs/stats/file tools; image/volume/network management; modifying compose files on disk; scheduled updates, webhooks, SSE progress, rollback-history DB, orphan-backup scanners, multi-host/Swarm.
 
 ## Background
 

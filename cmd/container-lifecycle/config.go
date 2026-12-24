@@ -5,10 +5,11 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 )
 
-// Config holds the six v1 environment variables. DOCKER_HOST is not read
+// Config holds the server's environment variables. DOCKER_HOST is not read
 // here; the moby client handles it via client.FromEnv.
 type Config struct {
 	ListenAddr      string
@@ -16,6 +17,7 @@ type Config struct {
 	DenyList        []string
 	SelfContainerID string
 	AllowedOrigins  []string
+	EnableExec      bool
 }
 
 func loadConfig() (Config, error) {
@@ -32,6 +34,13 @@ func loadConfig() (Config, error) {
 	cfg.DenyList = parseList(os.Getenv("DENY_LIST"))
 	cfg.SelfContainerID = strings.TrimSpace(os.Getenv("SELF_CONTAINER_ID"))
 	cfg.AllowedOrigins = parseList(os.Getenv("ALLOWED_ORIGINS"))
+	if raw := strings.TrimSpace(os.Getenv("ENABLE_EXEC")); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("ENABLE_EXEC %q: must be a boolean (true/false): %w", raw, err)
+		}
+		cfg.EnableExec = v
+	}
 	return cfg, nil
 }
 
@@ -50,8 +59,8 @@ func (c Config) String() string {
 	if c.AuthToken != "" {
 		token = "<redacted>"
 	}
-	return fmt.Sprintf("Config{ListenAddr:%q AuthToken:%s DenyList:%v SelfContainerID:%q AllowedOrigins:%v}",
-		c.ListenAddr, token, c.DenyList, c.SelfContainerID, c.AllowedOrigins)
+	return fmt.Sprintf("Config{ListenAddr:%q AuthToken:%s DenyList:%v SelfContainerID:%q AllowedOrigins:%v EnableExec:%t}",
+		c.ListenAddr, token, c.DenyList, c.SelfContainerID, c.AllowedOrigins, c.EnableExec)
 }
 
 func (c Config) LogValue() slog.Value {
@@ -65,6 +74,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Any("deny_list", c.DenyList),
 		slog.String("self_container_id", c.SelfContainerID),
 		slog.Any("allowed_origins", c.AllowedOrigins),
+		slog.Bool("enable_exec", c.EnableExec),
 	)
 }
 

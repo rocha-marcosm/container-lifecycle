@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -20,6 +21,7 @@ type Service struct {
 	docker  DockerClient
 	matcher Matcher
 	locks   *LockSet
+	runSem  chan struct{}
 	logger  *slog.Logger
 
 	// update state (ticket #4)
@@ -67,6 +69,7 @@ func NewService(docker DockerClient, denyList []string, selfID string, opts ...O
 		docker:          docker,
 		matcher:         NewMatcher(denyList, selfID),
 		locks:           NewLockSet(),
+		runSem:          make(chan struct{}, defaultMaxConcurrentRuns),
 		logger:          slog.Default(),
 		stabilityWindow: 10 * time.Second,
 		healthPoll:      time.Second,
@@ -90,15 +93,29 @@ func (s *Service) log() *slog.Logger {
 	return s.logger
 }
 
+const maxAuditFieldRunes = 128
+
+func truncateAuditField(v string) string {
+	trimmed := strings.TrimSpace(v)
+	runes := []rune(trimmed)
+	if len(runes) <= maxAuditFieldRunes {
+		return trimmed
+	}
+	return string(runes[:maxAuditFieldRunes]) + "..."
+}
+
 // audit outcomes: "ok", "denied", "busy", "error".
-func (s *Service) audit(start time.Time, tool, target, resolvedID, outcome string) {
-	s.log().Info("audit",
+func (s *Service) audit(start time.Time, tool, target, resolvedID, outcome string, extra ...any) {
+	args := make([]any, 0, 10+len(extra))
+	args = append(args,
 		"tool", tool,
-		"target", strings.TrimSpace(target),
+		"target", truncateAuditField(target),
 		"resolved_id", resolvedID,
 		"outcome", outcome,
 		"duration_ms", time.Since(start).Milliseconds(),
 	)
+	args = append(args, extra...)
+	s.log().Info("audit", args...)
 }
 
 func shortID(id string) string {
@@ -267,12 +284,12 @@ func (s *Service) GetContainer(ctx context.Context, target string) (ContainerDet
 
 // --- Mutating operations (ticket #3) ---
 //
-// Every mutating call follows the same order: resolve the target to its
-// canonical ID + normalized name via ContainerInspect, check the deny
-// list dynamically against DENY_LIST ∪ {selfID}, acquire the in-flight
-// lock on ID + name, validate arguments, then call Docker. Each call
-// emits one audit record (tool, target, resolved_id, outcome,
-// duration_ms) with outcome "ok", "denied", "busy", or "error".
+// Every mutating call validates cheap arguments up front, then resolves
+// the target to its canonical ID + normalized name via ContainerInspect,
+// checks the deny list dynamically against DENY_LIST ∪ {selfID}, acquires
+// the in-flight lock on ID + name, and calls Docker. Each call emits one
+// audit record (tool, target, resolved_id, outcome, duration_ms) with
+// outcome "ok", "denied", "busy", or "error".
 
 // MutationResult is returned by the mutating tools on success.
 type MutationResult struct {
@@ -331,25 +348,29 @@ func (s *Service) prepareMutationInspect(ctx context.Context, target string) (co
 
 // runMutation wraps a mutating lifecycle tool with audit logging, resolve,
 // deny-list enforcement, and in-flight locking.
-func (s *Service) runMutation(ctx context.Context, tool, target string, fn func(resolvedTarget) (MutationResult, error)) (MutationResult, error) {
+func runMutation[T any](s *Service, ctx context.Context, tool, target string, fn func(container.InspectResponse, resolvedTarget) (T, error), extra ...any) (T, error) {
 	start := time.Now()
 	outcome := "error"
 	var resolvedID string
-	defer func() { s.audit(start, tool, target, resolvedID, outcome) }()
+	defer func() { s.audit(start, tool, target, resolvedID, outcome, extra...) }()
 
-	_, r, unlock, oc, err := s.prepareMutationInspect(ctx, target)
+	var zero T
+	ins, r, unlock, oc, err := s.prepareMutationInspect(ctx, target)
 	resolvedID = r.id
 	if oc != "" {
 		outcome = oc
 	}
 	if err != nil {
-		return MutationResult{}, err
+		return zero, err
 	}
 	defer unlock()
 
-	result, err := fn(r)
+	result, err := fn(ins, r)
 	if err != nil {
-		return MutationResult{}, err
+		if errors.Is(err, ErrContainerDenied) {
+			outcome = "denied"
+		}
+		return zero, err
 	}
 	outcome = "ok"
 	return result, nil
@@ -368,7 +389,7 @@ func stopTimeoutSeconds(timeoutSeconds *int) (int, error) {
 }
 
 func (s *Service) StartContainer(ctx context.Context, target string) (MutationResult, error) {
-	return s.runMutation(ctx, "start_container", target, func(r resolvedTarget) (MutationResult, error) {
+	return runMutation(s, ctx, "start_container", target, func(_ container.InspectResponse, r resolvedTarget) (MutationResult, error) {
 		if _, err := s.docker.ContainerStart(ctx, r.id, moby.ContainerStartOptions{}); err != nil {
 			return MutationResult{}, fmt.Errorf("start container %q: %w", target, err)
 		}
@@ -376,12 +397,20 @@ func (s *Service) StartContainer(ctx context.Context, target string) (MutationRe
 	})
 }
 
+func (s *Service) runMutationWithTimeout(ctx context.Context, tool, target string, timeoutSeconds *int, fn func(resolvedTarget, int) (MutationResult, error)) (MutationResult, error) {
+	start := time.Now()
+	secs, err := stopTimeoutSeconds(timeoutSeconds)
+	if err != nil {
+		s.audit(start, tool, target, "", "error")
+		return MutationResult{}, err
+	}
+	return runMutation(s, ctx, tool, target, func(_ container.InspectResponse, r resolvedTarget) (MutationResult, error) {
+		return fn(r, secs)
+	})
+}
+
 func (s *Service) StopContainer(ctx context.Context, target string, timeoutSeconds *int) (MutationResult, error) {
-	return s.runMutation(ctx, "stop_container", target, func(r resolvedTarget) (MutationResult, error) {
-		secs, err := stopTimeoutSeconds(timeoutSeconds)
-		if err != nil {
-			return MutationResult{}, err
-		}
+	return s.runMutationWithTimeout(ctx, "stop_container", target, timeoutSeconds, func(r resolvedTarget, secs int) (MutationResult, error) {
 		if _, err := s.docker.ContainerStop(ctx, r.id, moby.ContainerStopOptions{Timeout: &secs}); err != nil {
 			return MutationResult{}, fmt.Errorf("stop container %q: %w", target, err)
 		}
@@ -390,11 +419,7 @@ func (s *Service) StopContainer(ctx context.Context, target string, timeoutSecon
 }
 
 func (s *Service) RestartContainer(ctx context.Context, target string, timeoutSeconds *int) (MutationResult, error) {
-	return s.runMutation(ctx, "restart_container", target, func(r resolvedTarget) (MutationResult, error) {
-		secs, err := stopTimeoutSeconds(timeoutSeconds)
-		if err != nil {
-			return MutationResult{}, err
-		}
+	return s.runMutationWithTimeout(ctx, "restart_container", target, timeoutSeconds, func(r resolvedTarget, secs int) (MutationResult, error) {
 		if _, err := s.docker.ContainerRestart(ctx, r.id, moby.ContainerRestartOptions{Timeout: &secs}); err != nil {
 			return MutationResult{}, fmt.Errorf("restart container %q: %w", target, err)
 		}
@@ -403,7 +428,7 @@ func (s *Service) RestartContainer(ctx context.Context, target string, timeoutSe
 }
 
 func (s *Service) RemoveContainer(ctx context.Context, target string, force bool) (MutationResult, error) {
-	return s.runMutation(ctx, "remove_container", target, func(r resolvedTarget) (MutationResult, error) {
+	return runMutation(s, ctx, "remove_container", target, func(_ container.InspectResponse, r resolvedTarget) (MutationResult, error) {
 		if r.running && !force {
 			return MutationResult{}, fmt.Errorf("container %q is running; pass force=true to stop and remove it", r.name)
 		}

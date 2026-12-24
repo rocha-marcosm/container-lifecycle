@@ -273,6 +273,10 @@ func (f *updFake) NetworkConnect(_ context.Context, net string, o moby.NetworkCo
 	return moby.NetworkConnectResult{}, f.netErr
 }
 
+func (f *updFake) ContainerExec(context.Context, string, lifecycle.ExecSpec, int) (lifecycle.ExecOutput, error) {
+	return lifecycle.ExecOutput{}, errors.New("updFake: not implemented")
+}
+
 var _ lifecycle.DockerClient = (*updFake)(nil)
 
 func mustIP2(s string) netip.Addr { return netip.MustParseAddr(s) }
