@@ -18,13 +18,14 @@ A multi-arch (`linux/amd64`, `linux/arm64`) Go 1.25 MCP server, single static bi
 
 ```bash
 docker run -d --name container-lifecycle \
+  --group-add "$(getent group docker | cut -d: -f3)" \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -p 127.0.0.1:8080:8080 \
   -e AUTH_TOKEN="$(openssl rand -hex 32)" \
   ghcr.io/rocha-marcosm/container-lifecycle:latest
 ```
 
-The image runs as **root by default** so `/var/run/docker.sock` works out of the box without host-specific group configuration. For a non-root setup with a read-only root filesystem and dropped Linux capabilities, see [Hardened deployment](#hardened-deployment).
+The image runs as non-root `1001:1001` by default (`USER 1001:1001` in `Dockerfile`). Pass `--group-add` with the host `docker` group ID so the container can open `/var/run/docker.sock`. For a Compose setup with a read-only root filesystem and dropped Linux capabilities, see [Hardened deployment](#hardened-deployment).
 
 ### compose.yaml
 
@@ -32,6 +33,8 @@ The image runs as **root by default** so `/var/run/docker.sock` works out of the
 services:
   container-lifecycle:
     image: ghcr.io/rocha-marcosm/container-lifecycle:latest
+    group_add:
+      - "${DOCKER_GID:?set DOCKER_GID in .env — from: getent group docker | cut -d: -f3}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     ports:
@@ -51,13 +54,15 @@ Endpoints:
 
 Use [`examples/compose.hardened.yaml`](examples/compose.hardened.yaml) to reduce the blast radius inside the container:
 
-- `user: "65532:65532"` runs the process as the `nonroot` user from `gcr.io/distroless/static-debian12`.
+- The image sets `USER 1001:1001` so the process runs as a non-root user and group without extra Compose fields.
 - `group_add` grants access to `/var/run/docker.sock` through the host `docker` group ID.
 - `read_only: true` mounts the container root filesystem read-only.
 - `cap_drop: [ALL]` removes all Linux capabilities from the container process.
 - `security_opt: [no-new-privileges:true]` blocks privilege escalation inside the container.
 
-Access to `/var/run/docker.sock` remains root-equivalent on the host even when the container runs as UID `65532`. These settings limit what an attacker can modify inside the container process.
+Linux checks numeric group ownership on the host socket file (`/var/run/docker.sock`). A fixed container GID such as `1001` cannot open the socket unless the host socket group matches that GID or you add the host `docker` group ID with `group_add`.
+
+Access to `/var/run/docker.sock` remains root-equivalent on the host even when the container runs as UID `1001`. These settings limit what an attacker can modify inside the container process.
 
 To deploy the hardened Compose file on a Docker host:
 

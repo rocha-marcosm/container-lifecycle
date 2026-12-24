@@ -1,7 +1,7 @@
 services:
   container-lifecycle:
     image: ghcr.io/rocha-marcosm/container-lifecycle:latest
-    user: "65532:65532"
+    # The image defaults to USER 1001:1001; group_add grants access to the host docker.sock GID.
     group_add:
       - "${DOCKER_GID:?set DOCKER_GID in .env (from: getent group docker | cut -d: -f3)}"
     read_only: true
