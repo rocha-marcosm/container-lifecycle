@@ -140,6 +140,9 @@ func (f *fakeDocker) ImageInspect(context.Context, string) (moby.ImageInspectRes
 func (f *fakeDocker) NetworkConnect(context.Context, string, moby.NetworkConnectOptions) (moby.NetworkConnectResult, error) {
 	return moby.NetworkConnectResult{}, errors.New("fake: not implemented")
 }
+func (f *fakeDocker) ContainerExec(context.Context, string, lifecycle.ExecSpec, int) (lifecycle.ExecOutput, error) {
+	return lifecycle.ExecOutput{}, errors.New("fake: not implemented")
+}
 
 var _ lifecycle.DockerClient = (*fakeDocker)(nil)
 
@@ -368,8 +371,9 @@ func TestStartStopRestartSuccess(t *testing.T) {
 
 func TestNegativeTimeoutRejectedNoDockerCallAndLockReleased(t *testing.T) {
 	ctx := context.Background()
+	buf := &lockedBuffer{}
 	f := &fakeDocker{inspect: runningInspect(fullID, "web", true)}
-	svc := lifecycle.NewService(f, nil, "")
+	svc := lifecycle.NewService(f, nil, "", lifecycle.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))))
 
 	if _, err := svc.StopContainer(ctx, "web", intPtr(-1)); err == nil {
 		t.Error("stop timeout -1: want error")
@@ -377,8 +381,21 @@ func TestNegativeTimeoutRejectedNoDockerCallAndLockReleased(t *testing.T) {
 	if _, err := svc.RestartContainer(ctx, "web", intPtr(-5)); err == nil {
 		t.Error("restart timeout -5: want error")
 	}
+	if len(f.inspectIDs) != 0 {
+		t.Errorf("negative timeout called ContainerInspect %d times (%v), want 0", len(f.inspectIDs), f.inspectIDs)
+	}
 	if mutatingCallCount(f) != 0 {
 		t.Errorf("negative timeout made %d docker calls, want 0: seq=%v", mutatingCallCount(f), f.sequence)
+	}
+	// Both invalid calls must still emit error audit records.
+	recs := buf.lines()
+	if len(recs) != 2 {
+		t.Fatalf("got %d audit records for negative timeouts, want 2: %v", len(recs), recs)
+	}
+	for i, wantTool := range []string{"stop_container", "restart_container"} {
+		if recs[i]["tool"] != wantTool || recs[i]["outcome"] != "error" || recs[i]["target"] != "web" || recs[i]["resolved_id"] != "" {
+			t.Errorf("audit[%d] = %v, want tool=%s outcome=error target=web resolved_id=''", i, recs[i], wantTool)
+		}
 	}
 	// Lock must not leak: a valid call afterwards succeeds.
 	if _, err := svc.StopContainer(ctx, "web", nil); err != nil {
@@ -720,6 +737,27 @@ func TestAuditReadOnlyTools(t *testing.T) {
 	svc = lifecycle.NewService(&fakeDocker{listErr: errors.New("gone")}, nil, "", lifecycle.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))))
 	_, _ = svc.ListContainers(ctx, true)
 	checkFields(t, find(buf.lines(), "list_containers"), "list_containers", "", "error")
+}
+
+func TestAuditTruncatesOversizedTarget(t *testing.T) {
+	ctx := context.Background()
+	buf := &lockedBuffer{}
+	svc := lifecycle.NewService(&fakeDocker{inspectErr: errors.New("no such")}, nil, "", lifecycle.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))))
+
+	oversized := strings.Repeat("x", 1024)
+	_, _ = svc.GetContainer(ctx, oversized)
+
+	recs := buf.lines()
+	if len(recs) != 1 {
+		t.Fatalf("got %d audit records, want 1", len(recs))
+	}
+	loggedTarget, _ := recs[0]["target"].(string)
+	if len(loggedTarget) >= len(oversized) || len(loggedTarget) > 256 {
+		t.Errorf("logged target length = %d, want truncated (<=256)", len(loggedTarget))
+	}
+	if !strings.HasSuffix(loggedTarget, "...") {
+		t.Errorf("logged target %q should indicate truncation with ...", loggedTarget)
+	}
 }
 
 func TestDetectSelfIDExplicitPaths(t *testing.T) {

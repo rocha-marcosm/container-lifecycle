@@ -26,6 +26,8 @@ type stubDocker struct {
 	stops       []stopRec
 	restarts    []stopRec
 	removes     []removeRec
+	creates     []moby.ContainerCreateOptions
+	execs       []lifecycle.ExecSpec
 }
 
 type stopRec struct {
@@ -82,15 +84,20 @@ func (s *stubDocker) ContainerRemove(_ context.Context, id string, o moby.Contai
 func (s *stubDocker) ContainerRename(context.Context, string, moby.ContainerRenameOptions) (moby.ContainerRenameResult, error) {
 	return moby.ContainerRenameResult{}, errors.New("stub: unused")
 }
-func (s *stubDocker) ContainerCreate(context.Context, moby.ContainerCreateOptions) (moby.ContainerCreateResult, error) {
-	return moby.ContainerCreateResult{}, errors.New("stub: unused")
+func (s *stubDocker) ContainerCreate(_ context.Context, o moby.ContainerCreateOptions) (moby.ContainerCreateResult, error) {
+	s.creates = append(s.creates, o)
+	return moby.ContainerCreateResult{ID: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"}, nil
 }
-func (s *stubDocker) ImagePull(context.Context, string) error { return errors.New("stub: unused") }
+func (s *stubDocker) ImagePull(context.Context, string) error { return nil }
 func (s *stubDocker) ImageInspect(context.Context, string) (moby.ImageInspectResult, error) {
 	return moby.ImageInspectResult{}, errors.New("stub: unused")
 }
 func (s *stubDocker) NetworkConnect(context.Context, string, moby.NetworkConnectOptions) (moby.NetworkConnectResult, error) {
 	return moby.NetworkConnectResult{}, errors.New("stub: unused")
+}
+func (s *stubDocker) ContainerExec(_ context.Context, _ string, spec lifecycle.ExecSpec, _ int) (lifecycle.ExecOutput, error) {
+	s.execs = append(s.execs, spec)
+	return lifecycle.ExecOutput{ExitCode: 0, Stdout: "ok\n"}, nil
 }
 
 var _ lifecycle.DockerClient = (*stubDocker)(nil)
@@ -120,7 +127,7 @@ func connect(t *testing.T, url string) *mcp.ClientSession {
 	return cs
 }
 
-func TestToolsListExactlySeven(t *testing.T) {
+func TestToolsListExactlyNine(t *testing.T) {
 	ts, _ := newTestServer(t, server.Config{})
 	cs := connect(t, ts.URL)
 
@@ -128,8 +135,8 @@ func TestToolsListExactlySeven(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Tools) != 7 {
-		t.Fatalf("tools/list returned %d tools, want exactly 7", len(res.Tools))
+	if len(res.Tools) != 9 {
+		t.Fatalf("tools/list returned %d tools, want exactly 9", len(res.Tools))
 	}
 	seen := map[string]*mcp.Tool{}
 	for _, tool := range res.Tools {
@@ -140,7 +147,9 @@ func TestToolsListExactlySeven(t *testing.T) {
 	}
 	wantReadOnly := map[string]bool{
 		"list_containers": true, "get_container": true,
-		"start_container": false, "stop_container": false, "restart_container": false, "remove_container": false, "update_container": false,
+		"start_container": false, "stop_container": false, "restart_container": false,
+		"remove_container": false, "update_container": false,
+		"run_container": false, "exec_container": false,
 	}
 	for name, ro := range wantReadOnly {
 		tool, ok := seen[name]
@@ -155,10 +164,12 @@ func TestToolsListExactlySeven(t *testing.T) {
 	if _, ok := seen["update_container"]; !ok {
 		t.Error("update_container missing (#4)")
 	}
-	if d := seen["remove_container"].Annotations.DestructiveHint; d == nil || !*d {
-		t.Errorf("remove_container: DestructiveHint=%v, want true", d)
+	for _, name := range []string{"remove_container", "exec_container"} {
+		if d := seen[name].Annotations.DestructiveHint; d == nil || !*d {
+			t.Errorf("%s: DestructiveHint=%v, want true", name, d)
+		}
 	}
-	for _, name := range []string{"start_container", "stop_container", "restart_container"} {
+	for _, name := range []string{"start_container", "stop_container", "restart_container", "run_container"} {
 		if d := seen[name].Annotations.DestructiveHint; d != nil && *d {
 			t.Errorf("%s: DestructiveHint=true, want false/nil", name)
 		}
@@ -284,6 +295,32 @@ func TestCallMutatingTools(t *testing.T) {
 	b, _ = json.Marshal(res.StructuredContent)
 	if !strings.Contains(string(b), `"removed"`) {
 		t.Errorf("remove structured = %s, want status removed", b)
+	}
+
+	// run_container
+	res = call("run_container", map[string]any{"image": "alpine:3.20", "name": "job1", "cmd": []string{"echo", "hi"}})
+	if res.IsError {
+		t.Fatalf("run_container IsError: %+v", res)
+	}
+	if len(stub.creates) != 1 || stub.creates[0].Name != "job1" {
+		t.Errorf("creates = %+v", stub.creates)
+	}
+	b, _ = json.Marshal(res.StructuredContent)
+	if !strings.Contains(string(b), `"running"`) {
+		t.Errorf("run structured = %s, want status running", b)
+	}
+
+	// exec_container
+	res = call("exec_container", map[string]any{"container": "web", "cmd": []string{"echo", "ok"}})
+	if res.IsError {
+		t.Fatalf("exec_container IsError: %+v", res)
+	}
+	if len(stub.execs) != 1 || len(stub.execs[0].Cmd) != 2 {
+		t.Errorf("execs = %+v", stub.execs)
+	}
+	b, _ = json.Marshal(res.StructuredContent)
+	if !strings.Contains(string(b), `"ok\n"`) {
+		t.Errorf("exec structured = %s, want stdout ok", b)
 	}
 }
 

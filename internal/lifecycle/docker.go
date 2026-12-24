@@ -1,10 +1,29 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
 
+	"github.com/moby/moby/api/pkg/stdcopy"
 	moby "github.com/moby/moby/client"
 )
+
+// ExecSpec describes a command execution inside a running container.
+type ExecSpec struct {
+	Cmd        []string
+	WorkingDir string
+	User       string
+	Env        []string
+}
+
+// ExecOutput holds the captured result of a container exec.
+type ExecOutput struct {
+	ExitCode        int
+	Stdout          string
+	Stderr          string
+	StdoutTruncated bool
+	StderrTruncated bool
+}
 
 // DockerClient is the subset of the moby client the lifecycle service needs.
 // Signatures mirror moby/client v0.6 except ImagePull, which the adapter
@@ -22,6 +41,7 @@ type DockerClient interface {
 	ImagePull(ctx context.Context, ref string) error
 	ImageInspect(ctx context.Context, ref string) (moby.ImageInspectResult, error)
 	NetworkConnect(ctx context.Context, networkID string, opts moby.NetworkConnectOptions) (moby.NetworkConnectResult, error)
+	ContainerExec(ctx context.Context, containerID string, spec ExecSpec, maxOutputBytes int) (ExecOutput, error)
 }
 
 // dockerAdapter is the real DockerClient over moby/client.
@@ -78,4 +98,91 @@ func (a dockerAdapter) ImageInspect(ctx context.Context, ref string) (moby.Image
 }
 func (a dockerAdapter) NetworkConnect(ctx context.Context, n string, o moby.NetworkConnectOptions) (moby.NetworkConnectResult, error) {
 	return a.cli.NetworkConnect(ctx, n, o)
+}
+
+func (a dockerAdapter) ContainerExec(ctx context.Context, containerID string, spec ExecSpec, maxOutputBytes int) (ExecOutput, error) {
+	created, err := a.cli.ExecCreate(ctx, containerID, moby.ExecCreateOptions{
+		Cmd:          spec.Cmd,
+		WorkingDir:   spec.WorkingDir,
+		User:         spec.User,
+		Env:          spec.Env,
+		AttachStdout: true,
+		AttachStderr: true,
+		TTY:          false,
+		Privileged:   false,
+	})
+	if err != nil {
+		return ExecOutput{}, err
+	}
+	attach, err := a.cli.ExecAttach(ctx, created.ID, moby.ExecAttachOptions{TTY: false})
+	if err != nil {
+		return ExecOutput{}, err
+	}
+	defer attach.Close()
+
+	// Unblock stdcopy.StdCopy immediately if ctx is cancelled or times out.
+	stop := context.AfterFunc(ctx, func() { attach.Close() })
+	defer stop()
+
+	stdoutBuf := &cappedBuffer{limit: maxOutputBytes}
+	stderrBuf := &cappedBuffer{limit: maxOutputBytes}
+	_, copyErr := stdcopy.StdCopy(stdoutBuf, stderrBuf, attach.Reader)
+	if ctx.Err() != nil {
+		return ExecOutput{
+			Stdout:          stdoutBuf.String(),
+			Stderr:          stderrBuf.String(),
+			StdoutTruncated: stdoutBuf.truncated,
+			StderrTruncated: stderrBuf.truncated,
+		}, ctx.Err()
+	}
+	if copyErr != nil {
+		return ExecOutput{}, copyErr
+	}
+
+	inspect, err := a.cli.ExecInspect(ctx, created.ID, moby.ExecInspectOptions{})
+	if err != nil {
+		return ExecOutput{}, err
+	}
+	return ExecOutput{
+		ExitCode:        inspect.ExitCode,
+		Stdout:          stdoutBuf.String(),
+		Stderr:          stderrBuf.String(),
+		StdoutTruncated: stdoutBuf.truncated,
+		StderrTruncated: stderrBuf.truncated,
+	}, nil
+}
+
+// cappedBuffer captures up to limit bytes and discards any overflow,
+// setting truncated=true so callers avoid unbounded memory growth.
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	if len(p) > rem {
+		b.buf.Write(p[:rem])
+		b.truncated = true
+		return len(p), nil
+	}
+	b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	return b.buf.String()
 }

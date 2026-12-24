@@ -1,8 +1,8 @@
 # container-lifecycle
 
-MCP server that exposes container lifecycle actions — start, stop, restart, remove, and update — to code agents.
+MCP server that exposes container lifecycle actions — start, stop, restart, remove, update, run, and exec — to code agents.
 
-A multi-arch (`linux/amd64`, `linux/arm64`) Go 1.25 MCP server, single static binary (`CGO_ENABLED=0`) on `gcr.io/distroless/static-debian12`, running on a Docker host with `/var/run/docker.sock` mounted. Stateless Streamable HTTP at `/mcp` plus `/healthz`, exactly seven tools for trusted LAN agents.
+A multi-arch (`linux/amd64`, `linux/arm64`) Go 1.25 MCP server, single static binary (`CGO_ENABLED=0`) on `gcr.io/distroless/static-debian12`, running on a Docker host with `/var/run/docker.sock` mounted. Stateless Streamable HTTP at `/mcp` plus `/healthz`, nine guardrailed tools for trusted LAN agents.
 
 ## ⚠️ Trust model — read this first
 
@@ -103,11 +103,11 @@ All configuration is via environment variables (6 total):
 
 The server's own container is deny-listed by default (self-protection): mutating calls against it — by name, short ID, or full ID — are refused.
 
-Hardcoded in v1 (not configurable): MCP path `/mcp`, liveness path `/healthz`, default stop timeout `10s`, update stability window `10s`, update healthcheck timeout `120s`.
+Hardcoded in v1 (not configurable): MCP path `/mcp`, liveness path `/healthz`, default stop timeout `10s`, update stability window `10s`, update healthcheck timeout `120s`, exec default/max timeout `30s`/`300s`, exec output cap `64 KiB` per stream.
 
-## Tools (exactly seven)
+## Tools (nine)
 
-Every tool call emits a structured JSON audit record (`tool`, `target`, `resolved_id`, `outcome`, `duration_ms`). Mutating tools additionally check the deny list and an in-flight lock.
+Every tool call emits a structured JSON audit record (`tool`, `target`, `resolved_id`, `outcome`, `duration_ms`; oversized `target` values are truncated). Mutating tools additionally check the deny list and an in-flight lock.
 
 | Tool | Inputs | Behavior |
 |---|---|---|
@@ -118,6 +118,8 @@ Every tool call emits a structured JSON audit record (`tool`, `target`, `resolve
 | `restart_container` | `container`, `timeout_seconds` (optional, same rules) | → `{status: "restarted", ...}` |
 | `remove_container` | `container`, `force` (bool, default `false`) | Refuses running containers without `force=true`. With force: stop (10s) then remove, **volumes always left untouched** → `{status: "removed", ...}` |
 | `update_container` | `container`, `force` (bool, default `false`) | Synchronous pull → stop/rename backup → recreate preserving config, bind mounts, anonymous volumes and networks → 10s stability + healthcheck → `{status: "updated" \| "already_up_to_date" \| "rolled_back" \| "rollback_failed", id, name, previous_image_id, new_image_id, reason?}`. On failure the backup is renamed back and restarted (`rolled_back`); if that restart fails, `rollback_failed` leaves the backup container intact under its backup name. |
+| `run_container` | `image`, optional `name`, `cmd`, `env`, `ports`, `working_dir`, `restart_policy`, `pull` | Creates and starts a new container with guardrailed options (no privileged mode, no host bind mounts, no host namespaces). Rejects deny-listed names. Cleans up the container if start fails → `{status: "running", id, name, image}`. |
+| `exec_container` | `container`, `cmd`, optional `working_dir`, `user`, `env`, `timeout_seconds` (1–300, default 30) | Runs a non-privileged, non-TTY command inside a running container. Enforces deny list and in-flight lock; caps stdout/stderr at 64 KiB each → `{id, name, exit_code, stdout, stderr, stdout_truncated?, stderr_truncated?}`. |
 
 Tool failures (deny-list rejection, busy container, running container without `force`, invalid arguments, Docker API errors) return MCP tool errors (`IsError: true`) with an actionable message.
 
@@ -150,7 +152,7 @@ Liveness probe (also the image `HEALTHCHECK`):
 
 ## Non-goals
 
-Logs/stats/`exec`/file tools; image/volume/network management; modifying compose files on disk; scheduled updates, webhooks, SSE progress, rollback-history DB, orphan-backup scanners, multi-host/Swarm.
+Logs/stats/file tools; image/volume/network management; modifying compose files on disk; scheduled updates, webhooks, SSE progress, rollback-history DB, orphan-backup scanners, multi-host/Swarm.
 
 ## Background
 

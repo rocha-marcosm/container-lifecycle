@@ -14,7 +14,7 @@ import (
 	"github.com/rocha-marcosm/container-lifecycle/internal/lifecycle"
 )
 
-const version = "0.0.1"
+const version = "0.1.0"
 
 // Config carries the HTTP-layer settings derived from env config in main.
 type Config struct {
@@ -55,6 +55,26 @@ type updateIn struct {
 	Force     bool   `json:"force,omitempty" jsonschema:"recreate even if the pulled image digest is unchanged (default false)"`
 }
 
+type runIn struct {
+	Image         string   `json:"image" jsonschema:"Docker image reference to run (e.g. alpine:3.20, nginx:latest)"`
+	Name          string   `json:"name,omitempty" jsonschema:"optional container name (rejected if on DENY_LIST)"`
+	Cmd           []string `json:"cmd,omitempty" jsonschema:"optional command and arguments"`
+	Env           []string `json:"env,omitempty" jsonschema:"optional environment variables in KEY=VALUE form"`
+	Ports         []string `json:"ports,omitempty" jsonschema:"optional port mappings (hostPort:containerPort[/proto] or hostIP:hostPort:containerPort[/proto])"`
+	WorkingDir    string   `json:"working_dir,omitempty" jsonschema:"optional working directory inside the container"`
+	RestartPolicy string   `json:"restart_policy,omitempty" jsonschema:"optional restart policy: no, always, unless-stopped, or on-failure"`
+	Pull          bool     `json:"pull,omitempty" jsonschema:"pull the image before creating the container (default false)"`
+}
+
+type execIn struct {
+	Container      string   `json:"container" jsonschema:"running container ID or name"`
+	Cmd            []string `json:"cmd" jsonschema:"non-empty command and arguments to execute"`
+	WorkingDir     string   `json:"working_dir,omitempty" jsonschema:"optional working directory inside the container"`
+	User           string   `json:"user,omitempty" jsonschema:"optional user (name or UID[:GID]) to run as"`
+	Env            []string `json:"env,omitempty" jsonschema:"optional extra environment variables in KEY=VALUE form"`
+	TimeoutSeconds *int     `json:"timeout_seconds,omitempty" jsonschema:"execution timeout in seconds (default 30, range 1-300)"`
+}
+
 func boolPtr(b bool) *bool { return &b }
 
 // NewHandler builds the HTTP handler: /healthz (unauthenticated) and /mcp
@@ -85,7 +105,7 @@ func NewHandler(svc *lifecycle.Service, cfg Config) (http.Handler, error) {
 		&mcp.ServerOptions{Logger: logger})
 
 	// Top-level generic AddTool: schema-validates input/output and maps
-	// handler errors to IsError results. Exactly seven tools.
+	// handler errors to IsError results. Nine tools total.
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_containers",
 		Description: "List containers on the Docker host. By default includes stopped containers.",
@@ -144,6 +164,38 @@ func NewHandler(svc *lifecycle.Service, cfg Config) (http.Handler, error) {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in updateIn) (*mcp.CallToolResult, lifecycle.UpdateResult, error) {
 		out, err := svc.UpdateContainer(ctx, in.Container, in.Force)
+		return nil, out, err
+	})
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "run_container",
+		Description: "Create and start a new container with guardrailed options (no privileged mode, no host bind mounts, no host namespaces). Rejects deny-listed names.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(true)},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in runIn) (*mcp.CallToolResult, lifecycle.RunResult, error) {
+		out, err := svc.RunContainer(ctx, lifecycle.RunOptions{
+			Image:         in.Image,
+			Name:          in.Name,
+			Cmd:           in.Cmd,
+			Env:           in.Env,
+			Ports:         in.Ports,
+			WorkingDir:    in.WorkingDir,
+			RestartPolicy: in.RestartPolicy,
+			Pull:          in.Pull,
+		})
+		return nil, out, err
+	})
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "exec_container",
+		Description: "Run a non-privileged, non-TTY command inside a running container. Blocked for deny-listed containers; output capped at 64 KiB per stream and timeout capped at 300s (default 30s).",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(false)},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in execIn) (*mcp.CallToolResult, lifecycle.ExecResult, error) {
+		out, err := svc.ExecContainer(ctx, lifecycle.ExecOptions{
+			Container:      in.Container,
+			Cmd:            in.Cmd,
+			WorkingDir:     in.WorkingDir,
+			User:           in.User,
+			Env:            in.Env,
+			TimeoutSeconds: in.TimeoutSeconds,
+		})
 		return nil, out, err
 	})
 
