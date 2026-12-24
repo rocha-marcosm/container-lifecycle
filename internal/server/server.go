@@ -14,7 +14,7 @@ import (
 	"github.com/rocha-marcosm/container-lifecycle/internal/lifecycle"
 )
 
-const version = "0.1.0"
+const version = "0.1.1"
 
 // Config carries the HTTP-layer settings derived from env config in main.
 type Config struct {
