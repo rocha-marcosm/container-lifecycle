@@ -181,7 +181,9 @@ func TestContainerExecAdapterErrors(t *testing.T) {
 	_ = s2.Close()
 	api2 := &fakeExecAPI{
 		attachConn: c2,
-		inspectFn:  func(int) (moby.ExecInspectResult, error) { return moby.ExecInspectResult{}, errors.New("inspect failed") },
+		inspectFn: func(int) (moby.ExecInspectResult, error) {
+			return moby.ExecInspectResult{}, errors.New("inspect failed")
+		},
 	}
 	if _, err := containerExecWithAPI(context.Background(), api2, "cid", ExecSpec{Cmd: []string{"x"}}, 64, time.Millisecond); err == nil || !strings.Contains(err.Error(), "inspect failed") {
 		t.Errorf("inspect err = %v, want inspect failed", err)
