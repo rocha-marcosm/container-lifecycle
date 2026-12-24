@@ -671,7 +671,9 @@ func TestAuditLogPerOutcome(t *testing.T) {
 	<-entered
 	_, _ = svc.StopContainer(ctx, "web", nil)
 	close(release)
-	<-done
+	if err := <-done; err != nil {
+		t.Errorf("first StopContainer failed: %v", err)
+	}
 	if r := find(buf.lines(), "busy"); r == nil {
 		t.Errorf("no busy audit record in %v", buf.lines())
 	} else {

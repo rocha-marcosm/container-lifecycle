@@ -127,7 +127,7 @@ func connect(t *testing.T, url string) *mcp.ClientSession {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cs.Close() })
+	t.Cleanup(func() { _ = cs.Close() })
 	return cs
 }
 
@@ -383,7 +383,7 @@ func postMCP(t *testing.T, url string, headers map[string]string) *http.Response
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { resp.Body.Close() })
+	t.Cleanup(func() { _ = resp.Body.Close() })
 	return resp
 }
 
@@ -393,7 +393,7 @@ func TestHealthzUnauthenticated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("/healthz = %d, want 200", resp.StatusCode)
 	}
@@ -417,7 +417,7 @@ func TestBearerAuth(t *testing.T) {
 			h["Authorization"] = tc.header
 		}
 		resp := postMCP(t, ts.URL, h)
-		io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, resp.Body)
 		if resp.StatusCode != tc.want {
 			t.Errorf("%s: status = %d, want %d", name, resp.StatusCode, tc.want)
 		}
@@ -439,7 +439,7 @@ func TestCrossOriginProtection(t *testing.T) {
 		"trusted Origin":                 {map[string]string{"Origin": "http://trusted.example"}, http.StatusOK},
 	} {
 		resp := postMCP(t, ts.URL, tc.headers)
-		io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, resp.Body)
 		if resp.StatusCode != tc.want {
 			t.Errorf("%s: status = %d, want %d", name, resp.StatusCode, tc.want)
 		}

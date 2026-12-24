@@ -331,15 +331,15 @@ func (s *Service) resolveInspect(ctx context.Context, target string) (container.
 // prepareMutationInspect resolves the full inspect response, deny-checks, and
 // locks. On error the returned outcome is the audit outcome to record
 // ("denied", "busy", or "error").
-func (s *Service) prepareMutationInspect(ctx context.Context, target string) (container.InspectResponse, resolvedTarget, func(), string, error) {
-	ins, r, err := s.resolveInspect(ctx, target)
+func (s *Service) prepareMutationInspect(ctx context.Context, target string) (ins container.InspectResponse, r resolvedTarget, unlock func(), outcome string, err error) {
+	ins, r, err = s.resolveInspect(ctx, target)
 	if err != nil {
 		return container.InspectResponse{}, r, nil, "error", err
 	}
 	if s.matcher.Denied(r.id, r.name) {
 		return container.InspectResponse{}, r, nil, "denied", fmt.Errorf("%w: %s", ErrContainerDenied, r.name)
 	}
-	unlock, err := s.locks.TryLock(r.id, normalizeName(r.name))
+	unlock, err = s.locks.TryLock(r.id, normalizeName(r.name))
 	if err != nil {
 		return container.InspectResponse{}, r, nil, "busy", err
 	}
@@ -348,7 +348,7 @@ func (s *Service) prepareMutationInspect(ctx context.Context, target string) (co
 
 // runMutation wraps a mutating lifecycle tool with audit logging, resolve,
 // deny-list enforcement, and in-flight locking.
-func runMutation[T any](s *Service, ctx context.Context, tool, target string, fn func(container.InspectResponse, resolvedTarget) (T, error), extra ...any) (T, error) {
+func runMutation[T any](ctx context.Context, s *Service, tool, target string, fn func(container.InspectResponse, resolvedTarget) (T, error), extra ...any) (T, error) {
 	start := time.Now()
 	outcome := "error"
 	var resolvedID string
@@ -389,7 +389,7 @@ func stopTimeoutSeconds(timeoutSeconds *int) (int, error) {
 }
 
 func (s *Service) StartContainer(ctx context.Context, target string) (MutationResult, error) {
-	return runMutation(s, ctx, "start_container", target, func(_ container.InspectResponse, r resolvedTarget) (MutationResult, error) {
+	return runMutation(ctx, s, "start_container", target, func(_ container.InspectResponse, r resolvedTarget) (MutationResult, error) {
 		if _, err := s.docker.ContainerStart(ctx, r.id, moby.ContainerStartOptions{}); err != nil {
 			return MutationResult{}, fmt.Errorf("start container %q: %w", target, err)
 		}
@@ -404,7 +404,7 @@ func (s *Service) runMutationWithTimeout(ctx context.Context, tool, target strin
 		s.audit(start, tool, target, "", "error")
 		return MutationResult{}, err
 	}
-	return runMutation(s, ctx, tool, target, func(_ container.InspectResponse, r resolvedTarget) (MutationResult, error) {
+	return runMutation(ctx, s, tool, target, func(_ container.InspectResponse, r resolvedTarget) (MutationResult, error) {
 		return fn(r, secs)
 	})
 }
@@ -428,7 +428,7 @@ func (s *Service) RestartContainer(ctx context.Context, target string, timeoutSe
 }
 
 func (s *Service) RemoveContainer(ctx context.Context, target string, force bool) (MutationResult, error) {
-	return runMutation(s, ctx, "remove_container", target, func(_ container.InspectResponse, r resolvedTarget) (MutationResult, error) {
+	return runMutation(ctx, s, "remove_container", target, func(_ container.InspectResponse, r resolvedTarget) (MutationResult, error) {
 		if r.running && !force {
 			return MutationResult{}, fmt.Errorf("container %q is running; pass force=true to stop and remove it", r.name)
 		}
