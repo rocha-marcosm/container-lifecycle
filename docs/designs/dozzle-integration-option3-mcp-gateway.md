@@ -1,89 +1,82 @@
 # Dozzle Integration — Option 3: External MCP Gateway Stack (Single `/mcp` Endpoint With Tool Deduplication)
 
 *   **Author:** mmurilo
-*   **Status:** Proposed
+*   **Status:** Proposed — Pending Phase 0 Spike
 *   **Date:** 2026-12-26
 
 --------------------------------------------------------------------------------
 
 ## Overview
 
-This design specifies **Option 3** for [GitHub issue #37](https://github.com/rocha-marcosm/container-lifecycle/issues/37): a co-located Docker Compose deployment pairing `container-lifecycle` and [Dozzle](https://github.com/amir20/dozzle) on an internal Docker bridge network behind a dedicated, zero-privilege **external MCP gateway** container (with **no** `/var/run/docker.sock` mount).
+This design specifies **Option 3** for [GitHub issue #37](https://github.com/rocha-marcosm/container-lifecycle/issues/37) (the third of three deployment topologies evaluated: [Option 1 side-by-side direct MCP](./dozzle-integration-option1-side-by-side.md), Option 2 L7 reverse proxy, and Option 3 external MCP gateway). It places a dedicated, socketless **external MCP gateway** container (no `/var/run/docker.sock` mount) in front of `container-lifecycle` and [Dozzle](https://github.com/amir20/dozzle) on a user-defined Docker bridge network.
 
-The gateway exposes a single authenticated Streamable HTTP `/mcp` endpoint to trusted LAN coding agents, multiplexes both upstream MCP servers (`container-lifecycle` at `/mcp` and Dozzle at `/api/mcp`), and hides Dozzle's overlapping discovery tools (`list_containers` and, on single-host stacks, `list_hosts`). `container-lifecycle` itself requires **zero Go code changes, zero new environment variables, and zero third-party credentials**.
+The gateway exposes a single authenticated Streamable HTTP `/mcp` endpoint bound to host loopback (`127.0.0.1:8080`), keeps both backend MCP endpoints off published host ports, aggregates `container-lifecycle`'s tools with Dozzle's three read-only log/stats tools (`get_container_logs`, `search_container_logs`, `get_container_stats`), and filters out Dozzle's overlapping `list_containers` and `list_hosts` tools. `container-lifecycle` itself requires **no Go code changes, no new environment variables, and no third-party credentials**. Out of the box, `127.0.0.1:8080` serves local agents on the Docker host (remote LAN agents connect over an SSH tunnel or an operator-managed TLS reverse proxy).
 
-Per the author's decision, the concrete gateway runtime remains an implementation-phase selection between two verified candidates—**LiteLLM Proxy** (`ghcr.io/berriai/litellm`) and a **custom thin Go MCP aggregator sidecar**—gated on a live Compose spike before final commitment.
+This document is a **pre-spike architecture specification**. Implementation is gated on a narrow **Phase 0 Live Spike** that evaluates **Candidate A: LiteLLM Proxy** (`ghcr.io/berriai/litellm`) first against hard numeric pass/fail thresholds; **Candidate B: Custom Thin Go Sidecar** (built in a separate companion repository) is pursued only if Candidate A fails Phase 0.
 
 ## The Problem
 
-Operators running `container-lifecycle` and Dozzle together on the same host may want three stack-level ergonomics that two direct MCP endpoints do not provide:
+Operators running `container-lifecycle` and Dozzle together on the same host may want three stack-level capabilities that two direct MCP endpoints do not provide:
 
-*   **Single MCP client configuration:** One `/mcp` URL and one auth boundary instead of registering two MCP servers per client.
-*   **Internal-only backend exposure:** Keeping `container-lifecycle`'s `/mcp` and Dozzle's `/api/mcp` off host ports, exposing only the gateway endpoint on loopback (or a private LAN interface).
-*   **Deduplicated tool discovery:** Eliminating the duplicate `list_containers` tool (and `list_hosts` on single-host deployments) so agents do not have to guess which server's `list_containers` to call.
+*   **Single MCP client configuration:** One `/mcp` URL and one auth token instead of registering two MCP servers per client.
+*   **Internal-only backend exposure:** Keeping `container-lifecycle`'s `/mcp` and Dozzle's `/api/mcp` off published host ports so only the gateway binds `127.0.0.1:8080`.
+*   **Deduplicated tool discovery:** Hiding Dozzle's `list_containers` and `list_hosts` so agents see one `list_containers` tool (`container-lifecycle`'s) alongside Dozzle's log and stats tools.
 
-Embedding a Dozzle proxy inside `container-lifecycle` was evaluated and rejected during brainstorming because it violates `container-lifecycle`'s documented "Logs/stats" Non-Goal, forces hardcoded static schemas onto a stateless server (`Stateless: true`), risks OOM-killing `container-lifecycle` mid-`update_container` when buffering unbounded log dumps, collapses read-only and mutating auth inside the `docker.sock` container, and becomes dead weight once remote hosts join a centralized Dozzle instance. Extracting aggregation into an external, zero-privilege gateway container solves the consolidation problem at the stack boundary while preserving `container-lifecycle`'s isolation.
+Embedding a Dozzle proxy inside `container-lifecycle` was ruled out because it reverses `container-lifecycle`'s "Logs/stats" Non-Goal, adds stateful upstream coupling to a stateless server, and mixes third-party credentials into the `docker.sock` container (see [Alternative A](#alternative-a-in-process-dozzle-mcp-proxy-inside-container-lifecycle)). Extracting aggregation into a socketless gateway container keeps `container-lifecycle` unchanged.
 
 ## Goals
 
-*   Require **zero Go code changes**, zero new environment variables, and zero third-party credentials inside `container-lifecycle`.
-*   Expose a single authenticated Streamable HTTP `/mcp` endpoint via a zero-privilege MCP gateway container that never mounts `/var/run/docker.sock`.
-*   Keep `container-lifecycle`'s `/mcp` and Dozzle's `/api/mcp` strictly on an internal Docker Compose network with no published host ports required for MCP traffic (Dozzle's Web UI port remains optional and separate).
-*   Aggregate `container-lifecycle`'s tools (8 default, or 9 with `ENABLE_EXEC=true`) with Dozzle's three log/stats tools (`get_container_logs`, `search_container_logs`, `get_container_stats`), filtering out Dozzle's `list_containers` (and `list_hosts` in single-host mode).
-*   Isolate failure domains and memory budgets: Dozzle crashes, restarts, or large log responses cannot OOM-kill `container-lifecycle` during a detached `update_container` swap, and `container-lifecycle` stays independently operational.
-*   Preserve forward compatibility with multi-host Dozzle: attaching remote hosts to centralized Dozzle requires only a gateway config change (re-enabling `list_hosts` and/or exposing Dozzle's `list_containers`) with zero changes to `container-lifecycle`.
-*   Protect both `dozzle` and the gateway container from accidental agent mutation by including both names in `container-lifecycle`'s `DENY_LIST`.
+*   Require no Go code changes, no new environment variables, and no third-party credentials inside `container-lifecycle`.
+*   Expose a single authenticated Streamable HTTP `/mcp` endpoint on `127.0.0.1:8080` via a socketless MCP gateway container (no `/var/run/docker.sock` mount).
+*   Keep `container-lifecycle` and `dozzle` on a user-defined Docker bridge network (`mcp-internal`) with no published host ports required for MCP traffic (optional Dozzle Web UI port publishing shares port `8080` with `/api/mcp` unless filtered externally).
+*   Aggregate `container-lifecycle`'s tools (8 default, or 9 with `ENABLE_EXEC=true`) with Dozzle's three read-only log/stats tools (`get_container_logs`, `search_container_logs`, `get_container_stats`), filtering out Dozzle's `list_containers` and `list_hosts`.
+*   Preserve independent `container-lifecycle` process health: Dozzle restarts or crashes never affect `container-lifecycle`'s `/healthz` or in-flight `update_container` swaps, and gateway timeouts for `container-lifecycle` never cut off long-running updates or `exec_container` calls.
+*   Protect `dozzle` and `mcp-gateway` from accidental agent mutation by listing both container names in `container-lifecycle`'s `DENY_LIST`.
 
 ## Non-Goals
 
 *   Modifying `container-lifecycle`'s Go source code, tool schemas, `/healthz` contract, or documented "Logs/stats" Non-Goal in [README.md](../../README.md) and [docs/designs/container-lifecycle.md](./container-lifecycle.md).
 *   Re-implementing Dozzle's log parsing, log search, or rolling stats collection.
 *   Enforcing `DENY_LIST` or secret/token regex redaction on Dozzle's read-only log and stats tools.
-*   Adding multi-host container mutation to `container-lifecycle`.
-*   Using `agentgateway` as the gateway runtime (ruled out by the author during drafting).
+*   Supporting multi-host Dozzle discovery or tool-name aliasing inside the gateway (`multi-host/Swarm` is a Non-Goal in [README.md](../../README.md); operators who later attach remote hosts to centralized Dozzle should register centralized Dozzle directly in their MCP client).
+*   Per-token read-only vs. mutating RBAC or database-backed virtual keys inside the gateway (operators who require separate read-only vs. mutating tokens should use [Option 1](./dozzle-integration-option1-side-by-side.md)).
+*   Using [`agentgateway`](https://agentgateway.dev/) or [`TBXark/mcp-proxy`](https://github.com/TBXark/mcp-proxy) (see [Alternatives Considered](#alternatives-considered)).
 
 ## Open Questions
 
-*   **Question 1 (Gateway Runtime Selection — Live Spike Required):** Choose between **Candidate A: LiteLLM Proxy** (`ghcr.io/berriai/litellm`, Dozzle-documented YAML with `disallowed_tools` and static `master_key`, ~1+ GB Python image) and **Candidate B: Custom Thin Go MCP Aggregator Sidecar** (separate distroless binary using `github.com/modelcontextprotocol/go-sdk` with zero `docker.sock`, ~15 MB image, bespoke code to maintain). A live Compose spike must benchmark idle/peak RAM, degraded startup and Dozzle-restart recovery, Streamable HTTP compatibility with real `amir20/dozzle`, and response-size handling before committing to one runtime.
-*   **Question 2 (Tool Name Prefixing & Parameter Asymmetry):** Confirm during the live spike whether Candidate A (LiteLLM) prefixes multiplexed tool names (for example, `dozzle-get_container_logs`) and whether preserving Dozzle's `container_id` parameter alongside `container-lifecycle`'s `container` parameter causes agent retry friction in practice.
-*   **Question 3 (Least-Privilege Auth Scoping):** Decide whether initial rollout uses a single gateway bearer token (accepting that all gateway callers hold both read-only Dozzle access and mutating `container-lifecycle` access) or immediately configures separate scoped tokens (e.g., LiteLLM virtual keys with Postgres, or two static tokens in a custom Go sidecar) for read-only vs. mutating agents.
-*   **Question 4 (Dozzle Container Hardening Compatibility):** Verify against the pinned `amir20/dozzle` image tag whether `read_only: true`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, and `group_add: [${DOCKER_GID}]` work without breaking `/api/mcp` or the Web UI.
+*   **Question 1 (Gateway Runtime Selection — Gated on Phase 0 Spike):** Verify whether **Candidate A: LiteLLM Proxy** (`ghcr.io/berriai/litellm`) passes all hard thresholds in the [Phase 0 Spike Decision Matrix](#phase-0-spike-decision-matrix) (memory ceiling, >60s `update_container` timeout compatibility, Dozzle boot-race/restart recovery, `ToolAnnotations` preservation, and 12-char short-ID handoff). Only if Candidate A fails does the team spin up **Candidate B: Custom Thin Go Sidecar** in its own companion repository (`rocha-marcosm/mcp-gateway`).
+*   **Question 2 (LiteLLM Tool Name Prefixing & Parameter Asymmetry):** Confirm during Phase 0 whether LiteLLM prepends server-name prefixes to aggregated tool names (for example, `dozzle-get_container_logs`) and whether Dozzle's `container_id` parameter alongside `container-lifecycle`'s `container` parameter causes agent retry loops.
 
 ## Critical User Journeys (CUJs)
 
 ### CUJ 1: Single-Endpoint Compose Deployment With Internal-Only Backends
 
-*   **Given**: A Docker host with `/var/run/docker.sock` and a `.env` file containing `DOCKER_GID`, `GATEWAY_AUTH_TOKEN`, `LIFECYCLE_AUTH_TOKEN`, and `DOZZLE_MCP_TOKEN` (≥32 characters).
-*   **When**: The operator runs `docker compose up -d` using the gateway Compose stack.
-*   **Then**: Only the gateway container publishes a loopback MCP port (for example, `127.0.0.1:8080`), while `container-lifecycle` and `dozzle` communicate exclusively over an internal Compose bridge network. An MCP client configured with a single URL and `GATEWAY_AUTH_TOKEN` connects and discovers 11 tools (8 lifecycle tools + 3 Dozzle log/stats tools; 12 with `ENABLE_EXEC=true`), with no duplicate `list_containers` or `list_hosts`.
+*   **Given:** A Docker host with `/var/run/docker.sock` and a `.env` file containing `DOCKER_GID` (from `stat -c '%g' /var/run/docker.sock`), `GATEWAY_AUTH_TOKEN` (`sk-` prefixed for LiteLLM), and `LIFECYCLE_AUTH_TOKEN`.
+*   **When:** The operator runs `docker compose up -d` using the gateway Compose stack.
+*   **Then:** Only `mcp-gateway` publishes a loopback MCP port (`127.0.0.1:8080`), while `container-lifecycle` and `dozzle` publish no host ports and communicate only over `mcp-internal`. An MCP client configured with one URL and `GATEWAY_AUTH_TOKEN` discovers 11 tools (8 lifecycle + 3 Dozzle log/stats; 12 with `ENABLE_EXEC=true`), with Dozzle's `list_containers` and `list_hosts` excluded.
 
-### CUJ 2: Deduplicated Agent Debugging Loop With Self-Protection
+### CUJ 2: Deduplicated Agent Debugging Loop With Control-Plane Protection
 
-*   **Given**: A trusted LAN agent is connected to the gateway's single `/mcp` endpoint, and `container-lifecycle`'s `DENY_LIST` includes both `dozzle` and the gateway container name.
-*   **When**: The agent calls `list_containers` (routed unambiguously to `container-lifecycle`), inspects logs and stats via `get_container_logs` / `search_container_logs` / `get_container_stats` (routed to Dozzle), calls `restart_container` or `update_container` on the target app, and attempts `stop_container` on `dozzle` or the gateway.
-*   **Then**: Target app diagnosis and lifecycle actions succeed through one endpoint, while mutating calls against `dozzle` or the gateway are rejected with `IsError: true` by `container-lifecycle`.
+*   **Given:** A local agent on the Docker host (or a remote LAN agent via SSH tunnel / operator-managed TLS reverse proxy) is connected to `http://127.0.0.1:8080/mcp`, and `container-lifecycle`'s `DENY_LIST` includes `dozzle,mcp-gateway` (while `container-lifecycle` self-protects automatically).
+*   **When:** The agent calls `list_containers` (routed to `container-lifecycle`), passes a returned 12-char container short ID to `get_container_logs` / `search_container_logs` / `get_container_stats` (routed to Dozzle), invokes `restart_container` or `update_container` on the target app, and mistakenly attempts `stop_container` on `dozzle` or `mcp-gateway`.
+*   **Then:** Target app diagnosis and lifecycle mutations succeed through one endpoint, while mutating calls against `dozzle`, `mcp-gateway`, or `container-lifecycle` itself are refused with `IsError: true`.
 
 ### CUJ 3: Upstream Outage Isolation & Recovery
 
-*   **Given**: The Compose stack is running and `dozzle` is stopped, slow to boot, or restarted during an upgrade.
-*   **When**: An agent calls `get_container_logs` while Dozzle is down, then calls `list_containers` or `restart_container` on `container-lifecycle`, and later retries `get_container_logs` after Dozzle comes back up.
-*   **Then**: The log call fails with an actionable error from the gateway, `container-lifecycle` tools and `/healthz` remain completely unaffected, and subsequent log calls succeed automatically once Dozzle recovers without restarting `container-lifecycle`.
-
-### CUJ 4: Reconfiguring for Multi-Host Dozzle Without Touching `container-lifecycle`
-
-*   **Given**: The operator later connects a remote Docker host to centralized Dozzle via a Dozzle agent.
-*   **When**: The operator updates the gateway's tool filter config to stop hiding `list_hosts` (and optionally exposes Dozzle's `list_containers` under a distinct prefix or route) and reloads the gateway.
-*   **Then**: Agents immediately gain multi-host log and stats visibility through the gateway while `container-lifecycle` requires zero code, image, or configuration changes.
+*   **Given:** The Compose stack is running and `dozzle` is stopped, slow to boot, or restarted during an upgrade.
+*   **When:** An agent calls `get_container_logs` while Dozzle is down, calls `list_containers` or `restart_container` on `container-lifecycle`, and later retries `get_container_logs` after Dozzle returns.
+*   **Then:** The log call returns an MCP tool error (`IsError: true`) naming the unreachable upstream, `container-lifecycle` tools and `docker exec container-lifecycle /container-lifecycle -healthcheck` remain healthy, and subsequent log calls succeed once Dozzle recovers without restarting `container-lifecycle`.
 
 ## Technical Plan (Architecture)
 
 ### High-Level Architecture
 
-Option 3 places a dedicated, zero-privilege **external MCP gateway** container in front of `container-lifecycle` and `dozzle` inside a single Docker Compose stack. Only the gateway publishes a loopback MCP port to the host. Both backend MCP servers communicate exclusively over an internal Docker bridge network (`mcp-internal`), and the gateway never mounts `/var/run/docker.sock`.
+Option 3 places a socketless **external MCP gateway** container (`mcp-gateway`, no `/var/run/docker.sock` mount) in front of `container-lifecycle` and `dozzle` on a standard user-defined Docker bridge network (`mcp-internal`). Only `mcp-gateway` publishes a host loopback port (`127.0.0.1:8080`). Neither `container-lifecycle` nor `dozzle` publishes host ports for MCP traffic.
 
 ```text
 +-------------------------------------------------------------------+
-| Trusted LAN Coding Agent                                          |
+| Local Agent on Docker Host                                        |
+| (or Remote LAN Agent via SSH Tunnel / External TLS Reverse Proxy) |
 +-------------------------------+-----------------------------------+
                                 |
                                 | POST /mcp (Single Streamable HTTP endpoint)
@@ -91,32 +84,32 @@ Option 3 places a dedicated, zero-privilege **external MCP gateway** container i
                                 | (127.0.0.1:8080)
                                 v
 +-------------------------------------------------------------------+
-| mcp-gateway (Zero-Privilege Container — NO docker.sock mount)     |
-|  - Candidate A: LiteLLM Proxy (config.yaml + disallowed_tools)    |
-|  - Candidate B: Custom Thin Go Aggregator Sidecar (distroless)    |
-|  - Exposes 11 tools (12 w/ ENABLE_EXEC):                          |
+| mcp-gateway (Socketless — NO /var/run/docker.sock mount)          |
+|  - Primary candidate: LiteLLM Proxy (config.yaml, port 4000)      |
+|  - Fallback if spike fails: Companion Go repo (distroless)        |
+|  - Exposes 11 tools (12 w/ ENABLE_EXEC=true):                     |
 |      * container-lifecycle: all 8/9 tools (owns list_containers)  |
 |      * dozzle: get_container_logs, search_container_logs,         |
 |                get_container_stats                                |
 |      * Hidden from dozzle: list_containers, list_hosts            |
 +----------------+---------------------------------+----------------+
                  |                                 |
-      Docker internal bridge network (mcp-internal — no host MCP ports)
+      User-defined Docker bridge (mcp-internal — no backend host ports)
                  |                                 |
    POST http://container-lifecycle:8080/mcp   POST http://dozzle:8080/api/mcp
-   Bearer: $LIFECYCLE_AUTH_TOKEN              Bearer: $DOZZLE_MCP_TOKEN
-                 |                                 |
+   Bearer: $LIFECYCLE_AUTH_TOKEN              No auth on internal bridge
+                 |                            (optional DOZZLE_AUTH_PROVIDER)
                  v                                 v
 +----------------------------------+  +----------------------------------+
-| container-lifecycle (unchanged)  |  | dozzle (amir20/dozzle)           |
+| container-lifecycle (unchanged)  |  | dozzle (amir20/dozzle:v11.6.7)   |
 |  - container_name:               |  |  - container_name: dozzle        |
 |      container-lifecycle         |  |  - DOZZLE_ENABLE_MCP=true        |
-|  - DENY_LIST:                    |  |  - DOZZLE_MCP_TOKEN (>=32 chars) |
-|      "dozzle,mcp-gateway"        |  |  - Optional Web UI port          |
-|  - AUTH_TOKEN required (:8080)   |  |    127.0.0.1:8081:8080 (note:    |
-|  - GET /healthz (process-only)   |  |    also exposes /api/mcp locally)|
-+----------------+-----------------+  +----------------+-----------------+
-                 |                                     |
+|  - Self-protected + DENY_LIST:   |  |  - cap_drop: [ALL], no-new-privs |
+|      "dozzle,mcp-gateway"        |  |  - Native 1 MB MCP log cap       |
+|  - AUTH_TOKEN required (:8080)   |  |  - Optional Web UI port          |
+|  - /healthz (process-only)       |  |    127.0.0.1:8081:8080 (shares   |
++----------------+-----------------+  |    8080 with /api/mcp locally)   |
+                 |                    +----------------+-----------------+
                  | /var/run/docker.sock:ro             | /var/run/docker.sock:ro
                  +------------------+------------------+
                                     v
@@ -127,222 +120,187 @@ Option 3 places a dedicated, zero-privilege **external MCP gateway** container i
 
 ### Runtime-Agnostic Gateway Contract
 
-Regardless of which candidate runtime is chosen after the live spike, the stack enforces five architectural invariants:
+Any gateway runtime selected after Phase 0 must satisfy six invariants:
 
-1. **Zero changes to `container-lifecycle`:** `container-lifecycle` runs its unmodified image on `mcp-internal` without published host ports. Because it binds `:8080` (non-loopback inside the container), `AUTH_TOKEN` (`$LIFECYCLE_AUTH_TOKEN`) remains mandatory and enforced on every internal request from the gateway.
-2. **Explicit `DENY_LIST` protection for the control plane:** Both `dozzle` and `mcp-gateway` set explicit `container_name` values in Compose and are listed in `container-lifecycle`'s `DENY_LIST: "dozzle,mcp-gateway"` so an agent cannot stop, remove, or restart either its gateway or its log backend.
-3. **Tool aggregation & deduplication contract:**
-   * All `container-lifecycle` tools (8 default, or 9 with `ENABLE_EXEC=true`) pass through unmodified; `container-lifecycle` is the sole provider of `list_containers` and `get_container`.
-   * Only Dozzle's three read-only log/stats tools (`get_container_logs`, `search_container_logs`, `get_container_stats`) are exposed; Dozzle's `list_containers` and `list_hosts` are filtered out in single-host mode.
-   * When remote hosts are later attached to Dozzle, removing `list_hosts` (and optionally exposing Dozzle's `list_containers` under a distinct prefix) is a gateway config change only.
-4. **Failure and memory isolation:**
-   * `container-lifecycle`'s `/healthz` remains strictly process-only (`200 OK`) and independent of gateway or Dozzle state.
-   * Gateway startup must not block `container-lifecycle` startup, and Dozzle outages/restarts must degrade only Dozzle tools (`IsError: true`) while lifecycle tools continue working and Dozzle tools self-heal once Dozzle returns.
-   * Log response buffering happens in the gateway container (which carries an explicit Docker memory limit, e.g., `mem_limit`), never inside `container-lifecycle`—eliminating the risk of OOM-killing `container-lifecycle` during a detached `update_container` swap.
-5. **Credential separation & hygiene:**
-   * Three distinct secrets in `.env`: `GATEWAY_AUTH_TOKEN` (client → gateway), `LIFECYCLE_AUTH_TOKEN` (gateway → `container-lifecycle`), and `DOZZLE_MCP_TOKEN` (gateway → `dozzle`, ≥32 chars).
-   * Upstream tokens stay inside the gateway container and are never echoed in MCP errors or gateway logs.
-   * **Optional Dozzle Web UI port caveat:** Dozzle serves both the Web UI and `/api/mcp` on port `8080`. If the operator publishes `127.0.0.1:8081:8080` for the Web UI, `/api/mcp` is also reachable on loopback (still protected by `DOZZLE_MCP_TOKEN`). Keeping Dozzle strictly internal hides both; exposing only the Web UI without `/api/mcp` requires an L7 reverse proxy rule blocking `/api/mcp` externally.
+1.  **Unmodified `container-lifecycle`:** `container-lifecycle` runs its unmodified image on `mcp-internal` with no published host ports. Because it listens on `:8080` (non-loopback inside the container), `AUTH_TOKEN` (`$LIFECYCLE_AUTH_TOKEN`) remains mandatory on every internal request from `mcp-gateway`.
+2.  **Control-plane `DENY_LIST` protection:** `container-lifecycle` auto-protects its own container via `DetectSelfID` and enforces `DENY_LIST: "dozzle,mcp-gateway"` against exact normalized container names (`container_name: dozzle` and `container_name: mcp-gateway`), preventing agents from stopping or removing the gateway or log provider.
+3.  **Tool aggregation & deduplication:** All `container-lifecycle` tools (8 default, or 9 with `ENABLE_EXEC=true`) pass through unmodified; `container-lifecycle` is the sole provider of `list_containers` and `get_container`. Only Dozzle's `get_container_logs`, `search_container_logs`, and `get_container_stats` are exposed; Dozzle's `list_containers` and `list_hosts` are filtered out. Per [Dozzle's MCP guide](https://dozzle.dev/guide/mcp), Dozzle accepts 12-char short container IDs (matching `container-lifecycle`'s `list_containers` output) in `container_id`.
+4.  **Per-upstream timeout contract:** `container-lifecycle` sets `WriteTimeout: 0` because synchronous `update_container` runs an image pull, a 10s stop, a detached post-stop swap (recreate + 10s stability window + up to 120s healthcheck, 5-minute safety cap), and `exec_container` allows timeouts up to 300s. The gateway must therefore use **per-upstream timeouts**: a short timeout (e.g., `30s`) for Dozzle calls, and a long timeout (`>= 360s`, plus unbounded gateway HTTP `WriteTimeout`) for `container-lifecycle` calls so updates and exec calls are never cut off mid-flight.
+5.  **Failure & memory isolation:** `container-lifecycle`'s `/healthz` remains process-only (`200 OK`) and independent of gateway/Dozzle state. Dozzle natively caps MCP log responses at `1 MB` ([Dozzle MCP guide](https://dozzle.dev/guide/mcp)), and `mcp-gateway` sets an explicit Docker `mem_limit` so log buffering occurs outside `container-lifecycle`'s process memory. Note that because `container-lifecycle` publishes no host ports, a gateway crash or OOM still severs agent access to both backends until `mcp-gateway` restarts (see [Risks & Mitigations](#risks--mitigations)).
+6.  **Credential & network boundary:**
+    *   In the default internal-only topology, `.env` holds two distinct tokens: `GATEWAY_AUTH_TOKEN` (client → gateway; `sk-` prefixed for LiteLLM) and `LIFECYCLE_AUTH_TOKEN` (gateway → `container-lifecycle`). Because `dozzle` sits solely on `mcp-internal` with `DOZZLE_AUTH_PROVIDER` unset (`none`), Dozzle ignores `DOZZLE_MCP_TOKEN` and uses `auth_type: none` over the internal bridge.
+    *   If an operator uncomments Dozzle's optional loopback Web UI port (`127.0.0.1:8081:8080`), Dozzle serves both the Web UI and `/api/mcp` on port `8080`; enable `DOZZLE_AUTH_PROVIDER=simple` (with `users.yml`) + `DOZZLE_MCP_TOKEN` (≥32 chars) if authenticated `/api/mcp` is required on loopback.
+    *   Upstream tokens stay inside `mcp-gateway` and must never appear in gateway logs or MCP error payloads.
 
-### Candidate Gateway Runtimes (Gated on Live Spike)
+### Shortlisted Gateway Candidates (Gated on Phase 0 Spike)
 
-#### Candidate A: LiteLLM Proxy (`ghcr.io/berriai/litellm`)
+#### Candidate A: LiteLLM Proxy (`ghcr.io/berriai/litellm`, Tested First)
 
-* **Mechanism:** Mounts a declarative `config.yaml` using LiteLLM's native `mcp_servers` block (explicitly documented in Dozzle's MCP guide):
-  * Registers `container_lifecycle` (`url: http://container-lifecycle:8080/mcp`, `transport: http`, `auth_type: bearer_token`, `auth_value: os.environ/LIFECYCLE_AUTH_TOKEN`).
-  * Registers `dozzle` (`url: http://dozzle:8080/api/mcp`, `transport: http`, `auth_type: bearer_token`, `auth_value: os.environ/DOZZLE_MCP_TOKEN`, `disallowed_tools: ["list_containers", "list_hosts"]`).
-  * Enforces inbound client auth via `general_settings.master_key: os.environ/GATEWAY_AUTH_TOKEN` (stateless YAML mode with no database required for single-token operation; optional Postgres + virtual keys with `mcp_tool_permissions` if read-only vs. mutating token separation is added later).
-* **Trade-offs:** Zero bespoke Go code to maintain, directly supported by Dozzle docs, built-in static bearer auth, and optional path to scoped virtual keys. Heavy container image (~1+ GB Python runtime) and higher idle memory footprint, with a large non-MCP feature surface (LLM routing).
+*   **Mechanism:** Mounts a read-only `examples/litellm-mcp-config.yaml` using LiteLLM's native `mcp_servers` block (documented in [Dozzle's MCP guide](https://dozzle.dev/guide/mcp) and [LiteLLM MCP docs](https://docs.litellm.ai/docs/mcp)):
+    *   Listens on container port `4000` (mapped to `127.0.0.1:8080:4000`, or run with `--port 8080`), started with `command: ["--config", "/app/config.yaml"]`.
+    *   Enforces inbound static bearer auth via `general_settings.master_key: os.environ/GATEWAY_AUTH_TOKEN` (`sk-` prefix required by LiteLLM, `store_model_in_db: false`, `model_list: []`).
+    *   Registers `container_lifecycle` (`url: http://container-lifecycle:8080/mcp`, `transport: http`, `auth_type: bearer_token`, `auth_value: os.environ/LIFECYCLE_AUTH_TOKEN`, long timeout `>= 360s`) and `dozzle` (`url: http://dozzle:8080/api/mcp`, `transport: http`, `auth_type: none`, `disallowed_tools: ["list_containers", "list_hosts"]`, `30s` timeout).
+*   **Trade-offs:** No custom Go code to write or maintain, documented in Dozzle's MCP guide, and built-in static bearer auth without a database. Heavy Python image (`>1 GB`), higher idle RAM, non-MCP HTTP routes on the same listener, and no `http.NewCrossOriginProtection()`.
 
-#### Candidate B: Custom Thin Go MCP Aggregator Sidecar (Separate Distroless Binary)
+#### Candidate B: Custom Thin Go MCP Aggregator Sidecar (Fallback Companion Repo Only If Candidate A Fails Phase 0)
 
-* **Mechanism:** A dedicated minimal Go static binary (`CGO_ENABLED=0`, `gcr.io/distroless/static-debian12`, `USER 1001:1001`, zero `/var/run/docker.sock`) built on `github.com/modelcontextprotocol/go-sdk`:
-  * Exposes Streamable HTTP `/mcp` with `http.NewCrossOriginProtection()` and constant-time bearer auth (`GATEWAY_AUTH_TOKEN`), plus process-only `GET /healthz`.
-  * Connects to internal upstreams using `mcp.NewClient` + `mcp.StreamableClientTransport` (`DisableStandaloneSSE: true`, custom `http.RoundTripper` injecting per-upstream Bearer headers and blocking cross-host redirects).
-  * Applies a per-upstream tool blocklist (`list_containers`, `list_hosts` on `dozzle`), preserves bare unprefixed tool names, enforces hard memory/latency guardrails (per-call timeout e.g. `30s`, `io.LimitReader` response-body byte cap e.g. `4 MiB`, concurrency semaphore e.g. `8` in-flight), and handles degraded startup and upstream restarts via singleflight lazy connect + single-retry session reconnect on `404`/EOF.
-  * Emits structured JSON audit records (`tool`, `upstream`, `outcome`, `duration_ms`, `reconnected`) without logging credentials or log payloads.
-* **Trade-offs:** ~15 MB distroless image, low idle RAM (<20 MiB), deterministic bare tool names, explicit OOM/timeout caps, and full control over static bearer auth (including optional two-token read-only vs. read-write scoping without Postgres). Requires building, testing, publishing, and maintaining a separate Go service and keeping its MCP client/schema handling compatible with upstream Dozzle releases.
+*   **Mechanism:** If Candidate A fails any hard Phase 0 pass bar (for example, RAM ceiling, broken long-running `update_container`, stripped `ToolAnnotations`, or unacceptable restart recovery), design and build a dedicated minimal Go static binary on `gcr.io/distroless/static-debian12` in a **separate companion repository** (for example, `rocha-marcosm/mcp-gateway`) with no `/var/run/docker.sock` mount.
+*   **Contract requirements if triggered (designed in companion repo):** Preserve bare unprefixed tool names, enforce `http.NewCrossOriginProtection()` + constant-time bearer auth, set per-upstream timeouts (`30s` Dozzle, `>= 360s` `container-lifecycle`) and independent per-upstream concurrency caps, configure `*http.Client.CheckRedirect` to refuse cross-host redirects, wrap upstream response bodies in a bounded `io.ReadCloser` (reading `maxBytes+1` to return an explicit `IsError: true` on overflow), register proxied tools via `(*mcp.Server).AddTool` with a defined degraded-startup `tools/list` strategy, and target `<30 MiB` idle RSS (~15 MB image).
+*   **Trade-offs:** Small footprint, full control over HTTP hardening and bare tool names, and per-upstream timeout/memory bounds; adds permanent maintenance of a second Go repository, CI pipeline, and upstream Dozzle MCP compatibility.
 
-### Live Spike Decision Matrix (Candidate A vs. Candidate B)
+### Phase 0 Spike Decision Matrix
 
-Before committing to one candidate for implementation, execute a local Compose spike against both candidates and evaluate these concrete criteria:
+Test **Candidate A (LiteLLM Proxy)** first against these hard pass/fail thresholds before investing any effort in Candidate B:
 
-| Criterion | Measurement / Pass Bar | Candidate A (LiteLLM) Focus | Candidate B (Thin Go Sidecar) Focus |
-| --- | --- | --- | --- |
-| **Resource footprint** | Image size, idle RSS, and peak RSS under concurrent 5-minute log queries | Verify acceptable RAM on target Docker host | Confirm <30 MiB idle RSS and bounded peak under `4 MiB` cap |
-| **Tool catalog & naming** | `tools/list` returns 11 tools (12 w/ `ENABLE_EXEC`); no duplicate `list_containers`/`list_hosts` | Check whether tool names are prefixed (e.g., `dozzle-get_container_logs`) and whether agents handle it cleanly | Verify bare tool names and stateless `tools/list` stability during degraded startup |
-| **Boot race & restart recovery** | Stop/restart `dozzle` while stack runs; lifecycle tools unaffected; Dozzle tools recover without restarting gateway or `container-lifecycle` | Test `docker compose restart dozzle` + boot before Dozzle is ready | Test lazy connect + `404`/EOF auto-reconnect under `-race` |
-| **Large log payload safety** | Wide `get_container_logs` query against noisy container does not OOM gateway or `container-lifecycle` | Test memory behavior under uncapped `limit` and container `mem_limit` | Verify `io.LimitReader` byte cap returns actionable `IsError: true` |
-| **Auth & least-privilege path** | Invalid token returns `401`; upstream tokens never appear in logs/errors; clear path if read-only agent separation is needed later | Verify `master_key` redaction and whether Postgres is needed for scoped keys | Verify constant-time auth and optional dual-token config |
-| **Maintenance cost** | Ongoing upgrade, CVE, and upstream Dozzle schema-drift effort | Track LiteLLM upgrade cadence and image CVE surface | Estimate ongoing Go codebase + CI/release maintenance |
+| Criterion | Hard Pass Bar (Candidate A) | Fallback Trigger (Move to Candidate B) |
+| --- | --- | --- |
+| **Resource footprint** | Idle RSS `<= 512 MiB` and peak RSS `<= 1 GiB` (`mem_limit: 1g`) under concurrent 5-minute log queries | Exceeds `512 MiB` idle or OOMs under `1g` cap |
+| **Tool catalog, naming & annotations** | `tools/list` returns 11 tools (12 w/ `ENABLE_EXEC=true`), hides Dozzle's `list_containers` and `list_hosts`, preserves `ToolAnnotations`, and agents invoke tools on first attempt without retry loops | Drops `ToolAnnotations` or prefixing causes repeated agent call failures |
+| **Cross-server ID handoff** | 12-char short ID from `container-lifecycle`'s `list_containers` succeeds directly in Dozzle's `get_container_logs` and `get_container_stats` | ID translation or routing fails |
+| **Long-running lifecycle calls** | A `>60s` `update_container` call completes without gateway timeout | Gateway cuts off `update_container` or `exec_container` early |
+| **Boot race & restart recovery** | Starting with `dozzle` stopped, or running `docker compose restart dozzle`, keeps lifecycle tools healthy and recovers Dozzle tools without restarting `container-lifecycle` or `mcp-gateway` | Gateway requires restart after Dozzle restart or blocks lifecycle calls |
+| **Auth & secret hygiene** | Unauthenticated `/mcp` returns `401`; `GATEWAY_AUTH_TOKEN` and `LIFECYCLE_AUTH_TOKEN` never appear in gateway stdout logs or MCP error responses | Token leak or broken static bearer auth |
 
 ## Alternatives Considered
 
-### Alternative A: In-Process Opt-In Same-Host Dozzle MCP Proxy Inside `container-lifecycle`
+### Alternative A: In-Process Dozzle MCP Proxy Inside `container-lifecycle`
 
-*   **Pros**: Eliminates the third gateway container while delivering a single `/mcp` endpoint and deduplicated `list_containers`.
-*   **Cons**: Violates `container-lifecycle`'s documented "Logs/stats" Non-Goal; forces hardcoded static schemas onto a stateless server (`Stateless: true`) to survive degraded startup; stores third-party credentials inside the `docker.sock` container; risks OOM-killing `container-lifecycle` mid-`update_container` when buffering unbounded log dumps under `WriteTimeout: 0`; and breaks once remote hosts join centralized Dozzle.
-*   **Reason for Rejection**: Rejected by author (in favor of the Ideal Final Result): negative return on investment and unacceptable coupling inside the privileged lifecycle server. Extracting aggregation to an external zero-`docker.sock` gateway container isolates failure domains, memory budgets, and future multi-host reconfiguration.
+*   **Pros:** Eliminates the third gateway container while delivering one `/mcp` endpoint and deduplicated `list_containers`.
+*   **Cons:** Reverses `container-lifecycle`'s documented "Logs/stats" Non-Goal; forces hardcoded static schemas onto a stateless (`Stateless: true`) server to survive degraded startup (because stateless HTTP cannot push `notifications/tools/list_changed`); stores third-party credentials inside the `docker.sock` container; couples log buffering into the same process running `WriteTimeout: 0` detached `update_container` swaps; and breaks once remote hosts join centralized Dozzle.
+*   **Reason for Rejection:** Violates `container-lifecycle`'s single-purpose boundary and mixes upstream protocol/credential maintenance into the privileged `docker.sock` container.
 
 ### Alternative B: Re-Implement Dozzle's Logs and Stats Natively Inside `container-lifecycle`
 
-*   **Pros**: Removes runtime dependency on Dozzle's MCP server altogether.
-*   **Cons**: Duplicates Dozzle's log-level detection, JSON parsing, multi-line grouping, log search, and ~5-minute rolling stats collector while Dozzle already runs in the Compose stack for its Web UI.
-*   **Reason for Rejection**: Rejected by author: unnecessary duplication of Dozzle's engine and maintenance burden.
+*   **Pros:** Removes runtime dependency on Dozzle's MCP endpoint altogether.
+*   **Cons:** Duplicates Dozzle's log-level detection, JSON parsing, multi-line grouping, log search, and ~5-minute rolling stats collector while Dozzle already runs in the Compose stack for its Web UI.
+*   **Reason for Rejection:** Duplicates Dozzle's core engine and ongoing maintenance while Dozzle is already deployed in the stack.
 
-### Alternative C: Multi-Host Dozzle Support Inside a Single-Host `container-lifecycle` Proxy
+### Alternative C: L7 Reverse Proxy Stack (Option 2 — Single Host Port, Two Paths)
 
-*   **Pros**: Allows querying remote hosts from an in-process proxy.
-*   **Cons**: Creates split-brain container discovery and name collisions between multi-host Dozzle visibility and local-only `docker.sock` lifecycle mutations.
-*   **Reason for Rejection**: Rejected by author: incompatible with `container-lifecycle`'s single-host boundary (resolved cleanly in Option 3 by keeping multi-host routing and tool-visibility rules in the external gateway config).
+*   **Pros:** Lightweight reverse proxy keeps backend ports off the host, terminates TLS, and preserves separate per-path bearer tokens.
+*   **Cons:** Does not merge tools into one `/mcp` endpoint or filter out Dozzle's duplicate `list_containers` and `list_hosts`.
+*   **Reason for Rejection:** Adds a third container without delivering single-endpoint tool aggregation and deduplication.
 
-### Alternative D: Apply `DENY_LIST` or Secret/Token Content Redaction to Dozzle Read-Only Tools
+### Alternative D: `agentgateway` as the Option 3 Gateway Runtime
 
-*   **Pros**: Aims to block log reads on protected containers or scrub accidental credential leaks from log lines.
-*   **Cons**: Blocking `DENY_LIST` containers breaks read-only incident debugging on protected services; regex/entropy log redaction misses custom formats (false confidence) while corrupting 64-char Docker digests, commit SHAs, and IDs needed during debugging.
-*   **Reason for Rejection**: Rejected by author: `DENY_LIST` is not useful on read-only tools, and content redaction carries higher breakage risk than benefit.
+*   **Pros:** Small, database-free Rust static binary with Streamable HTTP multiplexing and CEL `mcpAuthorization` tool filtering ([agentgateway](https://agentgateway.dev/)).
+*   **Cons:** Younger standalone YAML config schema; inbound authentication centers on OAuth/JWT (`mcpAuthentication`) rather than simple static bearer tokens without an external identity provider or extra reverse proxy.
+*   **Reason for Rejection:** OAuth/JWT-centric inbound auth and evolving YAML schema add unnecessary friction for a local static-token LAN Compose stack compared to LiteLLM's Dozzle-documented static `master_key` config or a thin Go sidecar.
 
-### Alternative E: Fail Fast at Startup When Dozzle Is Unreachable
+### Alternative E: `TBXark/mcp-proxy` as the Option 3 Gateway Runtime
 
-*   **Pros**: Catches misconfigured Dozzle URLs or tokens at boot.
-*   **Cons**: Causes Compose startup races and prevents lifecycle tools from starting whenever Dozzle is down or restarting.
-*   **Reason for Rejection**: Rejected by author: degraded startup with per-call errors and self-healing recovery is required so Dozzle outages never block lifecycle management.
+*   **Pros:** Lightweight Go binary supporting `streamable-http`, static bearer tokens, and `toolFilter` blocklists ([TBXark/mcp-proxy](https://github.com/TBXark/mcp-proxy)).
+*   **Cons:** Exposes each upstream server on its own per-server URL path (`/<serverName>/mcp`) rather than aggregating multiple upstreams into one `/mcp` endpoint.
+*   **Reason for Rejection:** Does not satisfy Option 3's single `/mcp` endpoint aggregation requirement.
 
-### Alternative F: L7 Reverse Proxy Stack (Single Host Port, Two Paths)
+*(Companion choice: [Option 1 — Side-by-Side Compose Stack](./dozzle-integration-option1-side-by-side.md) is retained as the lower-footprint alternative when two client MCP entries and separate read-only vs. mutating tokens are preferred over single-endpoint deduplication.)*
 
-*   **Pros**: Lightweight reverse proxy keeps Dozzle internal and separates per-path auth tokens cleanly.
-*   **Cons**: Does not merge tools into one `/mcp` endpoint or filter out duplicate `list_containers` / `list_hosts`.
-*   **Reason for Rejection**: Not selected by author: adds a third container without achieving single-endpoint tool deduplication.
+## Risks & Mitigations
 
-### Alternative G: `agentgateway` as the Option 3 Gateway Runtime
-
-*   **Pros**: Small, database-free Rust static binary with native Streamable HTTP multiplexing and CEL `mcpAuthorization` tool filtering.
-*   **Cons**: Younger ecosystem with evolving standalone YAML schemas; inbound authentication centers on OAuth/JWT (`mcpAuthentication`) rather than simple static bearer tokens without an external IdP or proxy.
-*   **Reason for Rejection**: Rejected by author during drafting: narrowed the live-spike candidates to LiteLLM Proxy (Dozzle-documented static `master_key` YAML) and a custom thin Go sidecar.
-
-### Alternative H: `TBXark/mcp-proxy` as the Option 3 Gateway Runtime
-
-*   **Pros**: Lightweight Go binary supporting `streamable-http`, static bearer tokens, and `toolFilter` blocklists.
-*   **Cons**: Exposes each upstream server on its own per-server URL path (`/<serverName>/mcp`) rather than aggregating multiple backends into a single unified `/mcp` endpoint.
-*   **Reason for Rejection**: Rejected during technical verification: does not satisfy Option 3's single `/mcp` endpoint aggregation requirement.
-
-*(Note: **Option 1 — Side-by-Side Compose Stack** is not rejected; it is drafted separately as the zero-extra-container companion option for deployments that prefer minimal footprint and native read-only vs. mutating token separation over single-endpoint deduplication.)*
-
---------------------------------------------------------------------------------
+| Risk | Impact | Mitigation |
+| --- | --- | --- |
+| **Gateway as a single point of failure (SPOF)** | Because `container-lifecycle` publishes no host ports, a gateway crash, OOM kill, or bad config reload severs agent access to both Dozzle and `container-lifecycle`. | Set `restart: unless-stopped` and an explicit `mem_limit` (`1g` LiteLLM / `128m` Go sidecar), rely on Dozzle's native 1 MB MCP answer cap, and verify degraded/restart behavior in Phase 0. Operators who cannot tolerate a gateway SPOF should use [Option 1](./dozzle-integration-option1-side-by-side.md). |
+| **Gateway compromise / token-holder blast radius** | Although `mcp-gateway` mounts no `/var/run/docker.sock`, it holds `LIFECYCLE_AUTH_TOKEN`, so compromising the gateway grants access to `container-lifecycle`'s guardrailed tool surface and unredacted Dozzle logs. | Bind `mcp-gateway` strictly to `127.0.0.1:8080`, never log upstream tokens, and restrict `container-lifecycle` with `DENY_LIST: "dozzle,mcp-gateway"`. |
+| **Single-token permission collapse** | Under one `GATEWAY_AUTH_TOKEN`, every gateway client receives both read-only Dozzle access and mutating lifecycle authority. | Restrict gateway access to trusted agents (matching `README.md`'s trust model). Operators needing separate read-only vs. mutating tokens should use [Option 1](./dozzle-integration-option1-side-by-side.md). |
+| **Plaintext LAN exposure** | Re-binding `127.0.0.1:8080` to a LAN interface sends `GATEWAY_AUTH_TOKEN` and unredacted container logs over plaintext HTTP. | Bind `127.0.0.1:8080` by default; require an external TLS-terminating reverse proxy or SSH tunnel for remote LAN agents. |
+| **Candidate A (LiteLLM) wider HTTP surface & missing `CrossOriginProtection`** | Unlike `container-lifecycle`, LiteLLM exposes non-MCP HTTP routes and does not use Go's `http.NewCrossOriginProtection()`. | Keep `127.0.0.1:8080` loopback-only (or behind a reverse proxy allowing only `/mcp` with Origin checks), and verify telemetry/logging suppression in Phase 0. |
+| **Unreachable internal Dozzle links in MCP log responses** | Per [Dozzle's MCP guide](https://dozzle.dev/guide/mcp), Dozzle constructs log deep-links from the host header it receives (`http://dozzle:8080/...`), which browsers outside Docker cannot open. | Document that browser log deep-links from proxied MCP responses are internal Docker URLs unless the operator configures a reverse proxy forwarding `Host`/`X-Forwarded-Host` and `X-Forwarded-Proto`. |
 
 ## Non-Functional Requirements
 
-*   **Security & Privacy**: The gateway container mounts **no** `/var/run/docker.sock` and runs read-only/non-root where supported by the chosen runtime. However, because the gateway holds `LIFECYCLE_AUTH_TOKEN`, compromising the gateway grants access to `container-lifecycle`'s guardrailed tool surface (and under a single `GATEWAY_AUTH_TOKEN`, all gateway clients share both read-only Dozzle and mutating lifecycle permissions unless scoped keys/tokens are configured). All three tokens (`GATEWAY_AUTH_TOKEN`, `LIFECYCLE_AUTH_TOKEN`, `DOZZLE_MCP_TOKEN`) must be distinct 64-char hex values, never logged, and never echoed in MCP errors. `DENY_LIST` on `container-lifecycle` must include both `dozzle` and `mcp-gateway`. Note that proxied Dozzle logs remain unredacted and may contain application secrets.
-*   **Performance, Latency & Resource Footprint**: Adds one local Docker bridge hop (<1–2 ms) per MCP call and eliminates ~170 tokens of duplicate discovery schemas (`list_containers`, `list_hosts`). The gateway container must set an explicit Docker memory cap (`mem_limit`) and upstream request timeouts so large Dozzle log queries cannot starve host memory or affect `container-lifecycle`.
-*   **Rollout & Rollback**: `container-lifecycle` itself is completely unchanged. Adopting Option 3 only adds Compose services and a gateway config file; rolling back to Option 1 (two direct MCP endpoints) or standalone `container-lifecycle` requires only removing the gateway service from Compose and updating the MCP client config, with zero persistent state migration.
+*   **Security & Privacy:** `mcp-gateway` mounts no `/var/run/docker.sock` and binds only `127.0.0.1:8080`. `GATEWAY_AUTH_TOKEN` and `LIFECYCLE_AUTH_TOKEN` are distinct secrets, never logged or echoed in MCP errors. `DENY_LIST` on `container-lifecycle` includes `dozzle,mcp-gateway`. Because Dozzle logs are unredacted and may contain application secrets, restrict gateway access to agents trusted with host-wide log visibility.
+*   **Performance, Latency & Resource Footprint:** Adds one local Docker bridge hop plus gateway JSON-RPC processing latency (to be measured in Phase 0; material for Python-based LiteLLM vs. native Go) and removes two duplicate discovery tool schemas (`list_containers`, `list_hosts`). `mcp-gateway` sets an explicit Docker `mem_limit` (`1g` for Candidate A; `128m` for Candidate B) and per-upstream request timeouts (`30s` Dozzle; `>= 360s` `container-lifecycle`).
+*   **Rollout & Rollback:** `container-lifecycle` itself is unchanged. Adopting Candidate A adds Compose services and a YAML config file (adopting Candidate B additionally requires building and maintaining a separate Go companion repository). Rolling back to [Option 1](./dozzle-integration-option1-side-by-side.md) or standalone `container-lifecycle` requires removing `mcp-gateway` from Compose, re-publishing loopback host ports on `container-lifecycle` (and `dozzle` for Option 1), and updating the MCP client config, with no persistent state migration.
 
-### Additional Resources
+--------------------------------------------------------------------------------
+
+## Additional Resources
 
 *   [README.md](../../README.md)
 *   [docs/designs/container-lifecycle.md](./container-lifecycle.md)
+*   [docs/designs/dozzle-integration-option1-side-by-side.md](./dozzle-integration-option1-side-by-side.md)
 *   [examples/compose-example.yaml](../../examples/compose-example.yaml)
-*   [GitHub Issue #37](https://github.com/rocha-marcosm/container-lifecycle/issues/37)
+*   [GitHub issue #37](https://github.com/rocha-marcosm/container-lifecycle/issues/37)
 *   [Dozzle MCP Documentation](https://dozzle.dev/guide/mcp)
+*   [LiteLLM MCP Gateway Documentation](https://docs.litellm.ai/docs/mcp)
+*   [agentgateway](https://agentgateway.dev/)
+*   [TBXark/mcp-proxy](https://github.com/TBXark/mcp-proxy)
 
-### Future Improvements
+## Future Improvements
 
-*   **Scoped read-only vs. mutating gateway tokens**: Add per-key tool permissions (LiteLLM virtual keys with Postgres, or dual static tokens in the thin Go sidecar) so read-only troubleshooting agents can use the single gateway endpoint without holding lifecycle mutation access.
-*   **Multi-host Dozzle profile**: Add a commented multi-host gateway config block showing how to re-enable `list_hosts` and disambiguate Dozzle's `list_containers` once remote Dozzle agents are attached.
+*   **Multi-host Dozzle:** If remote hosts are later attached to centralized Dozzle, connect centralized Dozzle directly as a separate MCP server in the client (keeping single-host `container-lifecycle` decoupled) rather than adding multi-host tool-aliasing complexity to the gateway.
+*   **Scoped read-only vs. mutating access:** If a separate read-only agent is added later, grant it direct access via [Option 1](./dozzle-integration-option1-side-by-side.md) rather than introducing a Postgres database into the gateway stack.
 
 --------------------------------------------------------------------------------
 
 ## Detailed Implementation Plan
 
-Option 3 requires **zero modifications to `container-lifecycle`'s Go source code, `go.mod`, `Dockerfile`, or existing CI jobs**. Implementation proceeds in two stages: a short **Phase 0 Live Spike** to select between Candidate A (LiteLLM Proxy) and Candidate B (Custom Thin Go MCP Aggregator Sidecar), followed by creating the selected gateway artifacts and Compose stack.
+Option 3 requires no modifications to `container-lifecycle`'s Go source code, `go.mod`, `Dockerfile`, or existing CI workflows. Implementation starts with **Phase 0 (Live Spike)** testing Candidate A first; only after Phase 0 confirms Candidate A (or triggers Candidate B in a separate companion repo) do Phases 1 and 2 execute.
 
-### Phase 0: Live Spike (Gateway Runtime Selection — Resolves Open Questions 1–4)
+### Phase 0: Live Spike (Validate Candidate A First)
 
-Execute a throwaway local Compose spike (outside committed repo files, in a scratch directory) running `container-lifecycle:local` and `amir20/dozzle` on an internal bridge network behind both candidates:
+Execute a throwaway local Compose spike (outside committed repo files, in a scratch directory) running `container-lifecycle:local` and `amir20/dozzle:v11.6.7` behind a pinned `ghcr.io/berriai/litellm` release tag on a standard user-defined Docker bridge network (`mcp-internal`):
 
-1.  **Spike Candidate A (LiteLLM Proxy):** Stand up `ghcr.io/berriai/litellm` with a minimal YAML configuring `container_lifecycle` (`/mcp`) and `dozzle` (`/api/mcp`, `disallowed_tools: ["list_containers", "list_hosts"]`) and `master_key`. Measure image size, idle/peak RSS (`docker stats`), `tools/list` names (checking for target prefixes), behavior when `dozzle` is stopped at boot or restarted mid-session, and behavior under an uncapped `get_container_logs` query.
-2.  **Spike Candidate B (Thin Go Sidecar Prototype):** Build a minimal throwaway Go prototype using `github.com/modelcontextprotocol/go-sdk` (`mcp.StreamableHTTPHandler` + `mcp.StreamableClientTransport` with `DisableStandaloneSSE: true`, `io.LimitReader` 4 MiB cap, 30s per-call timeout, singleflight lazy connect/reconnect) with zero `docker.sock`. Measure image size, idle/peak RSS, bare tool names, degraded startup/reconnect under `docker compose restart dozzle`, and exact implementation complexity.
-3.  **Record Decision:** Compare measured results against the Live Spike Decision Matrix in **Technical Plan (Architecture)**, record the chosen candidate (and resolve Open Questions 1–4) in the final design doc / issue #37, and execute **either** Path A or Path B below.
+1.  Start `ghcr.io/berriai/litellm` (`command: ["--config", "/app/config.yaml"]`, `ports: ["127.0.0.1:8080:4000"]`, `mem_limit: 1g`) with a minimal YAML config setting `model_list: []`, `general_settings.master_key: os.environ/GATEWAY_AUTH_TOKEN` (`sk-` prefixed), `container_lifecycle` (`/mcp`, Bearer `$LIFECYCLE_AUTH_TOKEN`, timeout `>= 360s`), and `dozzle` (`/api/mcp`, `auth_type: none`, `disallowed_tools: ["list_containers", "list_hosts"]`, timeout `30s`).
+2.  Measure and verify every row of the [Phase 0 Spike Decision Matrix](#phase-0-spike-decision-matrix):
+    *   Image size, idle RSS, and peak RSS (`docker stats`) under concurrent 5-minute log queries.
+    *   `tools/list` output: 11 tools (12 with `ENABLE_EXEC=true`), `ToolAnnotations` preserved, and whether LiteLLM prepends server-name prefixes to tool names.
+    *   12-char short-ID handoff from `container-lifecycle`'s `list_containers` into Dozzle's `get_container_logs` and `get_container_stats`.
+    *   Long-running `update_container` (>60s) completing without gateway timeout.
+    *   Cold-boot degraded startup (`dozzle` stopped before `mcp-gateway` starts) and `docker compose restart dozzle` recovery without restarting `container-lifecycle` or `mcp-gateway`.
+    *   `401` on unauthenticated `/mcp`, plus verifying `GATEWAY_AUTH_TOKEN` and `LIFECYCLE_AUTH_TOKEN` never appear in gateway logs or MCP errors.
+3.  **Decision Gate:**
+    *   **If Candidate A passes all hard bars:** Record the pinned `ghcr.io/berriai/litellm` tag and observed tool-naming behavior in this doc and issue #37, then execute Phases 1 and 2 below.
+    *   **If Candidate A fails any hard bar:** Stop before Phase 1. Candidate B lives unconditionally in a separate companion repository (`rocha-marcosm/mcp-gateway`) with its own design doc, Go module (`go 1.27`, `github.com/modelcontextprotocol/go-sdk`, `mcp.NewStreamableHTTPHandler`), and multi-arch CI; return to Phase 1 here only to point `examples/compose-dozzle-gateway-example.yaml` at that published image (`mem_limit: 128m`).
 
-### Target Files to Create/Modify
+### Phase 1: Compose Stack, Gateway Config & Live Verification (Path A — LiteLLM)
 
-#### Shared Stack & Documentation Files (Both Paths)
+#### 1. `examples/compose-dozzle-gateway-example.yaml` (Create)
 
-##### 1. `examples/compose-dozzle-gateway-example.yaml` (Create)
+*   **Type / Scope:** Co-located Docker Compose stack with socketless external MCP gateway
+*   **Proposed Changes:**
+    *   Define a standard user-defined Docker bridge network (`mcp-internal`, without `internal: true` so `mcp-gateway` can publish `127.0.0.1:8080:4000` reliably while backends publish no host ports).
+    *   Define `container-lifecycle`: mirrors [examples/compose-example.yaml](../../examples/compose-example.yaml) verbatim (including `restart: unless-stopped`), adding `container_name: container-lifecycle`, `AUTH_TOKEN: "${LIFECYCLE_AUTH_TOKEN:?set LIFECYCLE_AUTH_TOKEN in .env (generate: openssl rand -hex 32)}"`, `DENY_LIST: "dozzle,mcp-gateway"` (with comment to append other critical containers), `networks: [mcp-internal]`, and **no `ports:`**.
+    *   Define `dozzle`: `image: amir20/dozzle:v11.6.7`, `container_name: dozzle`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, `/var/run/docker.sock:/var/run/docker.sock:ro`, `DOZZLE_ENABLE_MCP: "true"`, `restart: unless-stopped`, `networks: [mcp-internal]`, and **no `ports:`** by default (with a commented optional `127.0.0.1:8081:8080` Web UI block explaining that exposing port `8081` also exposes `/api/mcp` directly on loopback without gateway filtering, and advising `DOZZLE_AUTH_PROVIDER=simple` + `DOZZLE_MCP_TOKEN` if enabled).
+    *   Define `mcp-gateway`: pinned `ghcr.io/berriai/litellm:<phase0-pinned-tag>`, `container_name: mcp-gateway`, **no `/var/run/docker.sock` mount**, `ports: ["127.0.0.1:8080:4000"]`, `mem_limit: 1g`, `command: ["--config", "/app/config.yaml"]`, read-only bind mount `./litellm-mcp-config.yaml:/app/config.yaml:ro`, `environment:` passing `GATEWAY_AUTH_TOKEN: "${GATEWAY_AUTH_TOKEN:?set GATEWAY_AUTH_TOKEN in .env (generate: echo sk-$(openssl rand -hex 32))}"` and `LIFECYCLE_AUTH_TOKEN: "${LIFECYCLE_AUTH_TOKEN:?set LIFECYCLE_AUTH_TOKEN in .env}"`, `restart: unless-stopped`, and `networks: [mcp-internal]`.
 
-*   **Type / Scope**: Co-located Docker Compose stack with external zero-privilege MCP gateway
-*   **Proposed Changes**:
-    *   Define an internal Docker bridge network (`mcp-internal`, `internal: true` if outbound internet access is not needed by the gateway or backends; otherwise standard user-defined bridge with no published host ports on `container-lifecycle` and `dozzle`).
-    *   Define `container-lifecycle` (`ghcr.io/rocha-marcosm/container-lifecycle:latest`, `container_name: container-lifecycle`, hardened flags matching [examples/compose-example.yaml](../../examples/compose-example.yaml), `AUTH_TOKEN: "${LIFECYCLE_AUTH_TOKEN:?...}"`, `DENY_LIST: "dozzle,mcp-gateway"`, attached to `mcp-internal`, **no `ports:`**).
-    *   Define `dozzle` (`amir20/dozzle`, `container_name: dozzle`, `DOZZLE_ENABLE_MCP: "true"`, `DOZZLE_MCP_TOKEN: "${DOZZLE_MCP_TOKEN:?...}"`, `/var/run/docker.sock:/var/run/docker.sock:ro`, attached to `mcp-internal`, **no `ports:`** by default, with a commented optional `127.0.0.1:8081:8080` Web UI block noting the loopback `/api/mcp` exposure caveat).
-    *   Define `mcp-gateway` (`container_name: mcp-gateway`, **no `/var/run/docker.sock` mount**, `ports: ["127.0.0.1:8080:8080"]`, explicit `mem_limit`, attached to `mcp-internal`, wired to either Path A's LiteLLM image + config mount or Path B's thin Go sidecar image + env/config).
-    *   Require all four `.env` variables via `${VAR:?...}` interpolation (`DOCKER_GID`, `GATEWAY_AUTH_TOKEN`, `LIFECYCLE_AUTH_TOKEN`, `DOZZLE_MCP_TOKEN`).
+#### 2. `examples/litellm-mcp-config.yaml` (Create)
 
-##### 2. `README.md` (Modify)
+*   **Type / Scope:** LiteLLM MCP gateway configuration mounted read-only into `mcp-gateway`
+*   **Proposed Changes:**
+    *   Set `model_list: []`, `general_settings.master_key: os.environ/GATEWAY_AUTH_TOKEN`, `general_settings.store_model_in_db: false`, and LiteLLM telemetry/verbose-log suppression flags verified in Phase 0.
+    *   Configure `mcp_servers.container_lifecycle` (`url: http://container-lifecycle:8080/mcp`, `transport: http`, `auth_type: bearer_token`, `auth_value: os.environ/LIFECYCLE_AUTH_TOKEN`, request timeout `>= 360s`).
+    *   Configure `mcp_servers.dozzle` (`url: http://dozzle:8080/api/mcp`, `transport: http`, `auth_type: none`, `disallowed_tools: ["list_containers", "list_hosts"]`, request timeout `30s`).
 
-*   **Type / Scope**: Operator documentation
-*   **Proposed Changes**:
-    *   Add a short section documenting the external MCP gateway option linking to `examples/compose-dozzle-gateway-example.yaml` (and contrasting it against Option 1's two-endpoint setup: single `/mcp` endpoint + deduplicated `list_containers` vs. extra container + single-token caveat).
-    *   Include the `.env` template (3 distinct `openssl rand -hex 32` tokens + `DOCKER_GID`), the single-entry MCP client JSON configuration schema (`http://127.0.0.1:8080/mcp` with `Authorization: Bearer <GATEWAY_AUTH_TOKEN>`), and instructions for re-enabling `list_hosts` when remote Dozzle agents are added later.
-    *   Leave `container-lifecycle`'s **Configuration** ("7 total"), **Tools** ("8 default, 9 with ENABLE_EXEC=true"), and **Non-goals** ("Logs/stats/file tools") unchanged.
+**Phase 1 Checkpoint:** Run all Compose and Live Stack Validation checks in [Verification Plan](#verification-plan) before updating `README.md`.
 
-##### 3. `examples/compose-example.yaml` (Modify — Optional Cross-Reference)
+### Phase 2: Operator Documentation & Final Hygiene Check
 
-*   **Type / Scope**: Existing standalone Compose example
-*   **Proposed Changes**:
-    *   Add a comment line pointing to `examples/compose-dozzle-gateway-example.yaml` (alongside Option 1 if both examples are shipped). Do not modify runtime fields.
+#### 3. `README.md` (Modify)
 
-#### Path A Files (Only If Candidate A — LiteLLM Proxy Is Selected After Spike)
+*   **Type / Scope:** Operator documentation
+*   **Proposed Changes:**
+    *   Add an H3 section `### Single-endpoint Compose stack (MCP gateway)` under `## Quick start` (after `### Hardened deployment`, or after `### Using alongside Dozzle` if present), linking to `examples/compose-dozzle-gateway-example.yaml` and `examples/litellm-mcp-config.yaml` (and contrasting with `examples/compose-dozzle-example.yaml` by filename rather than internal option numbers).
+    *   Document `.env` generation (`DOCKER_GID` via `stat -c '%g' /var/run/docker.sock`, `LIFECYCLE_AUTH_TOKEN` via `openssl rand -hex 32`, `GATEWAY_AUTH_TOKEN` with `sk-` prefix), the single-entry MCP client JSON example (`http://127.0.0.1:8080/mcp`, `Authorization: Bearer <your-gateway-token>`), the single-token trade-off (one token grants both read-only Dozzle and mutating lifecycle access), and the loopback-only bind / external TLS proxy note.
+    *   Leave `## Configuration` (7 environment variables), `## Tools` (8 default, 9 with `ENABLE_EXEC=true`), and `## Non-goals` ("Logs/stats/file tools") unchanged.
 
-##### 4A. `examples/litellm-mcp-config.yaml` (Create)
-
-*   **Type / Scope**: Declarative LiteLLM MCP gateway configuration mounted read-only into `mcp-gateway`
-*   **Proposed Changes**:
-    *   Define `general_settings.master_key: os.environ/GATEWAY_AUTH_TOKEN` (stateless YAML mode, `store_model_in_db: false` for single-token operation).
-    *   Define `mcp_servers.container_lifecycle` pointing to `http://container-lifecycle:8080/mcp` (`transport: http`, `auth_type: bearer_token`, `auth_value: os.environ/LIFECYCLE_AUTH_TOKEN`).
-    *   Define `mcp_servers.dozzle` pointing to `http://dozzle:8080/api/mcp` (`transport: http`, `auth_type: bearer_token`, `auth_value: os.environ/DOZZLE_MCP_TOKEN`, `disallowed_tools: ["list_containers", "list_hosts"]`).
-    *   Include commented guidance for multi-host Dozzle (removing `list_hosts` from `disallowed_tools`) and optional Postgres-backed virtual keys for read-only vs. mutating token separation.
-
-#### Path B Files (Only If Candidate B — Custom Thin Go Sidecar Is Selected After Spike)
-
-*Note: Candidate B should live in a separate companion repository (for example, `rocha-marcosm/mcp-gateway`) rather than expanding `container-lifecycle`'s binary and release matrix, so `container-lifecycle` keeps its single-purpose repo scope. If placed in a companion repository, create the following minimal package layout:*
-
-##### 4B. `cmd/mcp-gateway/config.go` & `cmd/mcp-gateway/main.go` (Create in companion repo)
-
-*   **Type / Scope**: CLI entry point, configuration parsing, and graceful shutdown
-*   **Proposed Changes**:
-    *   Parse `LISTEN_ADDR` (`:8080`), `GATEWAY_AUTH_TOKEN` (required on non-loopback binds, redacted in `String()`/`LogValue()`), `ALLOWED_ORIGINS`, upstream config file/env vars (name, URL, bearer token, blocked tool names), and hard caps (`UPSTREAM_TIMEOUT` default `30s`, `MAX_RESPONSE_BYTES` default `4 MiB`, `MAX_CONCURRENT_CALLS` default `8`).
-    *   Fail fast on malformed URLs, URL-embedded userinfo, or whitespace-only tokens; start degraded if an upstream is temporarily unreachable on the network.
-    *   Wire `http.Server` with `http.NewCrossOriginProtection()`, constant-time bearer auth, process-only `GET /healthz`, `-healthcheck` flag, and deterministic upstream transport cleanup on `SIGINT`/`SIGTERM`.
-
-##### 5B. `internal/gateway/aggregator.go` & `internal/gateway/client.go` (Create in companion repo)
-
-*   **Type / Scope**: Upstream MCP client pool, tool filtering, and bounded forwarding
-*   **Proposed Changes**:
-    *   Implement a `Client` wrapper around `mcp.NewClient` + `mcp.StreamableClientTransport` (`DisableStandaloneSSE: true`, custom `http.RoundTripper` injecting upstream `Authorization: Bearer ...` headers, refusing HTTP redirects via `CheckRedirect`, and bounding response reads with `io.LimitReader`).
-    *   Implement singleflight lazy connect and single-retry session reconnect on `404`/EOF when Dozzle or `container-lifecycle` restarts.
-    *   Implement an `Aggregator` registering unfiltered `container-lifecycle` tools plus non-blocked Dozzle tools (`get_container_logs`, `search_container_logs`, `get_container_stats`) onto a stateless `mcp.Server`, guarded by a concurrency semaphore and structured JSON audit logging (`tool`, `upstream`, `outcome`, `duration_ms`, `reconnected`; never logging tokens or log payloads).
-
-##### 6B. `internal/gateway/aggregator_test.go`, `cmd/mcp-gateway/config_test.go`, `Dockerfile`, `.github/workflows/ci.yml` (Create in companion repo)
-
-*   **Type / Scope**: Race-checked unit/integration tests, distroless multi-arch build, and CI
-*   **Proposed Changes**:
-    *   In-process fake MCP upstreams (`httptest.NewServer` + `mcp.NewStreamableHTTPHandler`) testing: tool filtering (11/12 tools, no `list_hosts` or duplicate `list_containers`), `401` inbound auth, token redaction in logs/errors, degraded startup + self-healing after upstream restart, timeout/cancellation, and `io.LimitReader` response-size rejection under `-race`.
-    *   Multi-arch (`linux/amd64`, `linux/arm64`) distroless `Dockerfile` (`CGO_ENABLED=0`, `USER 1001:1001`, `HEALTHCHECK`) and CI mirroring `container-lifecycle`'s validation gates (`gofmt`, `go vet`, `go test -race`, `golangci-lint`, `hadolint`, `gitleaks`, smoke test).
+**Phase 2 Checkpoint:** Confirm `git diff --stat` modifies zero Go source files, `go.mod`, `Dockerfile`, `examples/compose-example.yaml`, or `.github/workflows/`.
 
 ### Verification Plan
 
-*   **Compose Validation (Both Paths)**: Run `docker compose --env-file <temp.env> -f examples/compose-dozzle-gateway-example.yaml config` and confirm valid YAML, zero host port bindings on `container-lifecycle` and `dozzle`, and fail-fast errors when any required `.env` variable is missing.
-*   **Path A Validation (LiteLLM)**:
-    *   Start the full 3-container stack and inspect `docker ps` / `ss -tlnp` to verify only `127.0.0.1:8080` is published on the host.
-    *   Verify unauthenticated `POST http://127.0.0.1:8080/mcp` returns `401`.
-    *   Verify authenticated `tools/list` returns 11 tools (12 with `ENABLE_EXEC=true`) with Dozzle's `list_containers` and `list_hosts` absent.
-    *   Verify end-to-end tool calls: `list_containers`, `get_container_logs`, `search_container_logs`, `get_container_stats`, and `stop_container` against `dozzle` and `mcp-gateway` (both refused by `DENY_LIST`).
-    *   Verify failure isolation: `docker compose stop dozzle` → `list_containers` still succeeds and `container-lifecycle` `/healthz` stays `200 OK` → `docker compose start dozzle` → `get_container_logs` recovers without restarting `container-lifecycle` or `mcp-gateway`.
-*   **Path B Validation (Custom Thin Go Sidecar — in addition to the live stack checks above)**:
-    *   Format, vet, and race tests inside the builder image: `test -z "$(gofmt -l .)" && go vet ./... && CGO_ENABLED=1 go test -race ./...`.
-    *   Linting: `golangci-lint run` and `hadolint --failure-threshold warning - < Dockerfile`.
-    *   Multi-arch build (`docker buildx build --platform linux/amd64,linux/arm64`) and smoke test verifying `USER 1001:1001`, `/healthz` `200 ok`, `-healthcheck` exit `0`, unauthenticated `/mcp` `401`, and `io.LimitReader` cap under an oversized log response.
-*   **Secret Hygiene & `container-lifecycle` Integrity Check**: Confirm `git status` / `git diff` in `container-lifecycle` shows zero changes to Go code, `go.mod`, `Dockerfile`, or `.github/workflows/`, and zero hardcoded credentials.
+*   **Compose Schema & Fail-Fast Interpolation Validation:**
+    *   Run `docker compose --env-file <temp.env> -f examples/compose-dozzle-gateway-example.yaml config` and confirm exit `0` and zero `ports:` on `container-lifecycle` and `dozzle`.
+    *   Confirm omitting any of `DOCKER_GID`, `GATEWAY_AUTH_TOKEN`, or `LIFECYCLE_AUTH_TOKEN` causes `docker compose config` to exit non-zero.
+*   **Live Stack Validation:** Start the 3-container stack and verify:
+    *   `docker ps` confirms only `127.0.0.1:8080` is published by the stack.
+    *   Unauthenticated `POST http://127.0.0.1:8080/mcp` returns HTTP `401`.
+    *   Authenticated `tools/list` returns 11 tools (and 12 when `ENABLE_EXEC=true` is enabled on `container-lifecycle`), with Dozzle's `list_containers` and `list_hosts` absent and `ToolAnnotations` intact.
+    *   Read tool calls (`list_containers`, `get_container_logs`, `search_container_logs`, `get_container_stats` — using the tool names confirmed in Phase 0, prefixed if applicable) succeed using a 12-char short ID returned by `list_containers`.
+    *   Mutating `stop_container` calls targeting `dozzle` and `mcp-gateway` both return `IsError: true` (blocked by `DENY_LIST`) and leave both containers running.
+    *   Cold-boot degraded startup (`docker compose up -d container-lifecycle mcp-gateway` with `dozzle` stopped) and runtime restart (`docker compose stop dozzle` → `list_containers` succeeds and `docker exec container-lifecycle /container-lifecycle -healthcheck` exits `0` → `docker compose start dozzle` → `get_container_logs` succeeds without restarting `container-lifecycle` or `mcp-gateway`).
+    *   Wide `get_container_logs` query against a noisy container stays within `mem_limit: 1g` without OOM-killing `mcp-gateway` or interrupting `container-lifecycle`.
+    *   Runtime logs (`docker logs mcp-gateway`) and upstream outage MCP error payloads contain neither `GATEWAY_AUTH_TOKEN` nor `LIFECYCLE_AUTH_TOKEN`.
+*   **Repository Integrity & Secret Hygiene Check:** Run `git diff --stat` in `container-lifecycle` to confirm no Go source code, `go.mod`, `Dockerfile`, `examples/compose-example.yaml`, or `.github/workflows/` files were modified, and re-read the diff to confirm no real tokens were committed (verified by CI `gitleaks`).
 
 --------------------------------------------------------------------------------
 
