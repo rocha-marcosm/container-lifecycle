@@ -1,7 +1,7 @@
 # Dozzle Integration — Option 1: Side-by-Side Compose Stack (Direct MCP)
 
 *   **Author:** mmurilo
-*   **Status:** Proposed
+*   **Status:** Proposed — Live Checks Passed (2026-12-29)
 *   **Date:** 2026-12-26
 
 --------------------------------------------------------------------------------
@@ -106,7 +106,7 @@ Option 1 keeps `container-lifecycle` and Dozzle decoupled at runtime and compose
     *   Sets `container_name: dozzle` so `DENY_LIST: "dozzle"` matches regardless of the Compose project directory name (without `container_name`, Docker Compose names the container `<project>-dozzle-1`).
     *   Binds `127.0.0.1:8081:8080` to avoid colliding with `container-lifecycle` on `8080` while exposing both Dozzle's Web UI (`http://127.0.0.1:8081/`) and MCP endpoint (`http://127.0.0.1:8081/api/mcp`) on loopback only.
     *   Sets `DOZZLE_ENABLE_MCP: "true"`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, `/var/run/docker.sock:/var/run/docker.sock:ro`, and `restart: unless-stopped`. Because `amir20/dozzle` is built `FROM scratch` without a `USER` directive (running as UID `0`) and ships `/data` and `/tmp` inside the image, the example omits `user:`, `group_add:`, `read_only: true`, and `/data` volume persistence.
-    *   **Authentication behavior (`DOZZLE_AUTH_PROVIDER` vs. `DOZZLE_MCP_TOKEN`):** With `DOZZLE_AUTH_PROVIDER` unset (`none`, Dozzle's default), Dozzle serves both the Web UI and `/api/mcp` without authentication and ignores `DOZZLE_MCP_TOKEN` out loud. Loopback binding (`127.0.0.1:8081`) is therefore the access boundary in the baseline example. Operators who enable `DOZZLE_AUTH_PROVIDER=simple` (with `users.yml`) or `oidc` can add `DOZZLE_MCP_TOKEN` (validated by Dozzle to be ≥32 characters with no whitespace, e.g., `openssl rand -hex 32`) for headless Bearer auth on `/api/mcp`.
+    *   **Authentication behavior (`DOZZLE_AUTH_PROVIDER` vs. `DOZZLE_MCP_TOKEN`):** With `DOZZLE_AUTH_PROVIDER` unset (`none`, Dozzle's default), Dozzle serves both the Web UI and `/api/mcp` without authentication and explicitly ignores `DOZZLE_MCP_TOKEN` with a warning (`Ignoring --mcp-token: it only applies with --auth-provider simple or oidc`). Dozzle `v11.6.7` `/api/mcp` is stateless Streamable HTTP (`Mcp-Session-Id: null`). Loopback binding (`127.0.0.1:8081`) is therefore the access boundary in the baseline example. Operators who enable `DOZZLE_AUTH_PROVIDER=simple` (with `users.yml`) or `oidc` can add `DOZZLE_MCP_TOKEN` (validated by Dozzle to be ≥32 characters with no whitespace, e.g., `openssl rand -hex 32`) for headless Bearer auth on `/api/mcp`.
 
 3.  **Shared `.env` contract:**
     *   `DOCKER_GID`: Host Docker socket GID from `stat -c '%g' /var/run/docker.sock`.
@@ -147,7 +147,7 @@ Option 1 keeps `container-lifecycle` and Dozzle decoupled at runtime and compose
 ### Alternative D: External MCP Gateway Stack (Option 3 — Single `/mcp` Endpoint With Deduplication)
 
 *   **Pros:** Exposes a single `/mcp` endpoint, hides Dozzle's `list_containers` and `list_hosts`, and keeps both backend MCP ports off host bindings without modifying `container-lifecycle`.
-*   **Cons:** Adds a third container (`>1 GB` Python LiteLLM image or a separate custom Go repository to maintain), introduces a single point of failure in front of `container-lifecycle`, and collapses read-only and mutating access behind one gateway token by default.
+*   **Cons:** Adds a third container (`1.19 GB` Python LiteLLM `v1.115.1` image idling at `819–876 MiB` RSS, or a separate custom Go repository to maintain), introduces a single point of failure in front of `container-lifecycle`, and collapses read-only and mutating access behind one gateway token by default.
 *   **Reason for Rejection:** Retained as the companion design ([Option 3 — External MCP Gateway](./dozzle-integration-option3-mcp-gateway.md)) rather than rejected outright; Option 1 is the lower-footprint choice when two client entries are acceptable.
 
 ## Risks & Mitigations
@@ -163,7 +163,7 @@ Option 1 keeps `container-lifecycle` and Dozzle decoupled at runtime and compose
 ## Non-Functional Requirements
 
 *   **Security & Privacy:** Both containers mount `/var/run/docker.sock:ro` (root-equivalent on the host; for trusted private/host agents, not a multi-tenant security boundary). Both ports bind to `127.0.0.1`. `container-lifecycle` enforces `AUTH_TOKEN` on `/mcp`; Dozzle's baseline loopback setup relies on loopback isolation (with optional `DOZZLE_AUTH_PROVIDER` + `DOZZLE_MCP_TOKEN`).
-*   **Performance, Latency & Tool Overhead:** No extra network hops or proxy memory overhead. Connecting directly to both servers exposes two extra read-only discovery tool definitions (`dozzle`'s `list_containers` and `list_hosts`), which adds minor context overhead (and clients with deferred tool loading omit full schemas until requested).
+*   **Performance, Latency & Tool Overhead:** No extra network hops or proxy memory overhead. Measured on `container-lifecycle:local` (`5.79 MB`) + `amir20/dozzle:v11.6.7` (`27.8 MB`): **~33.6 MB** combined images, **~19.3 MiB** combined idle memory (`6.938 MiB` + `12.37 MiB`), and `0.4s` container startup. Connecting directly to both servers exposes `container-lifecycle`'s 8 default tools (`8,829` bytes JSON) and Dozzle's 5 read-only tools (`5,353` bytes JSON); Dozzle's two duplicate discovery tool definitions (`list_containers` and `list_hosts`) add **`914` bytes** (~228 tokens) of context overhead (clients with deferred tool loading omit full schemas until requested).
 *   **Rollout & Rollback:** Additive Compose example (`examples/compose-dozzle-example.yaml`) and `README.md` subsection. Existing `container-lifecycle` deployments and [examples/compose-example.yaml](../../examples/compose-example.yaml) remain unchanged. To roll back, stop the `dozzle` service and remove its entry from the MCP client config.
 
 --------------------------------------------------------------------------------
@@ -241,10 +241,25 @@ Because Option 1 modifies only a Compose example and `README.md`, Go build/vet/r
     *   `curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/` returns HTTP `200` (confirming `amir20/dozzle:v11.6.7` runs with `cap_drop: [ALL]` and `no-new-privileges:true`).
     *   Unauthenticated `POST` to `http://127.0.0.1:8080/mcp` returns HTTP `401`.
     *   Authenticated `POST http://127.0.0.1:8080/mcp` (`Content-Type: application/json`, `Accept: application/json, text/event-stream`, `Authorization: Bearer <AUTH_TOKEN>`) succeeds on `initialize` and `tools/list` (8 default tools), and `list_containers` reports `denied: true` for `dozzle`.
-    *   `POST http://127.0.0.1:8081/api/mcp` (`Content-Type: application/json`, `Accept: application/json, text/event-stream`) succeeds on `initialize` and `tools/list` (5 read-only tools; capture `Mcp-Session-Id` if returned by Dozzle).
+    *   `POST http://127.0.0.1:8081/api/mcp` (`Content-Type: application/json`, `Accept: application/json, text/event-stream`) succeeds on `initialize` and `tools/list` (5 read-only tools; Dozzle `v11.6.7` returns `Mcp-Session-Id: null` — stateless Streamable HTTP).
     *   Calling `stop_container` with `{"container":"dozzle"}` against `http://127.0.0.1:8080/mcp` returns `IsError: true` and leaves `dozzle` running (`docker ps` shows `dozzle` up).
     *   Running `docker compose -f examples/compose-dozzle-example.yaml stop dozzle` leaves `GET http://127.0.0.1:8080/healthz` returning HTTP `200` and `list_containers` succeeding on `http://127.0.0.1:8080/mcp`.
 *   **Diff & Secret Hygiene Check:** Run `git diff --stat` to confirm no Go source files, `go.mod`, `go.sum`, `Dockerfile`, `examples/compose-example.yaml`, or `.github/workflows/` files were modified. Re-read the full diff to confirm no real tokens or high-entropy secrets were committed (and let CI's `gitleaks` job verify against its ruleset).
+
+### Live Evaluation Results (2026-12-29)
+
+Evaluated on Linux `x86_64` (Ubuntu 26.04.1 LTS, Docker `29.10.2`) using `container-lifecycle:local` (`5,792,251` bytes, `serverInfo.version: 0.1.3`) and `amir20/dozzle:v11.6.7` (`27,838,594` bytes, `USER` unset / UID `0`). Because host port `8080` was occupied, published loopback ports were remapped to `127.0.0.1:18080` (`container-lifecycle`) and `127.0.0.1:18081` (`dozzle`). Full evidence is recorded in [issue #37 comment 8172773492](https://github.com/rocha-marcosm/container-lifecycle/issues/37#issuecomment-8172773492).
+
+| Check | Result | Measured Evidence |
+| --- | --- | --- |
+| Fail-fast `.env` interpolation | PASS | Valid `.env` exited `0`; missing `DOCKER_GID` or `AUTH_TOKEN` each exited non-zero |
+| Startup & footprint | PASS | `0.4s` container start; idle memory `6.938 MiB` (`container-lifecycle`) + `12.37 MiB` (`dozzle`) = **~19.3 MiB**; combined images **~33.6 MB** |
+| Hardening & health | PASS | `container-lifecycle`: `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `/healthz` HTTP `200` (`ok`), `docker exec /container-lifecycle -healthcheck` exit `0`. `dozzle`: `cap_drop: [ALL]`, `no-new-privileges:true`, `GET /` HTTP `200` |
+| Auth boundary & Dozzle warning | PASS | Unauth `POST /mcp` returned HTTP `401`. With `DOZZLE_MCP_TOKEN` set and `DOZZLE_AUTH_PROVIDER` unset, Dozzle returned HTTP `200` on unauth `POST /api/mcp` and logged `Ignoring --mcp-token: it only applies with --auth-provider simple or oidc` |
+| Tool catalogs & schema size | PASS | `container-lifecycle`: 8 tools (`8,829` bytes, all 4 annotation hints set). `dozzle`: 5 read-only tools (`5,353` bytes, `readOnlyHint: true`, `idempotentHint: false`, `Mcp-Session-Id: null`). Duplicate tools (`list_containers` + `list_hosts`): **`914` bytes** (~228 tokens) |
+| 12-char ID handoff & `DENY_LIST` | PASS | `list_containers` returned `id=944612da1b80`, `denied=True`. That short ID worked directly in `get_container_logs`, `get_container_stats`, and `search_container_logs`. `stop_container` on `eval37-dozzle` returned `isError: true` (`container is deny-listed: eval37-dozzle`) |
+| Browser deep-links | PASS | Log responses returned reachable loopback URLs: `http://127.0.0.1:18081/container/944612da1b80/time/{timestamp}?logId={id}` |
+| Outage isolation | PASS | Stopping `dozzle` left `container-lifecycle` `/healthz` at HTTP `200` (`ok`) and `list_containers` succeeding (`isError: None`) |
 
 --------------------------------------------------------------------------------
 
