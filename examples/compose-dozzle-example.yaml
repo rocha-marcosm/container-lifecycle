@@ -1,0 +1,53 @@
+# Co-located container-lifecycle + Dozzle stack (side-by-side direct MCP).
+#
+# Required .env variables next to this file:
+#   DOCKER_GID   from: stat -c '%g' /var/run/docker.sock
+#   AUTH_TOKEN   from: openssl rand -hex 32
+#
+# Security note:
+#   Both ports bind to 127.0.0.1 only. With DOZZLE_AUTH_PROVIDER unset (the default),
+#   Dozzle ignores DOZZLE_MCP_TOKEN and serves its Web UI and /api/mcp without auth.
+#   Loopback binding is the access boundary below. Do not expose port 8081 on a LAN
+#   interface without enabling DOZZLE_AUTH_PROVIDER (simple or oidc) and TLS.
+#   See https://dozzle.dev/guide/mcp for optional DOZZLE_MCP_TOKEN setup.
+
+services:
+  container-lifecycle:
+    image: ghcr.io/rocha-marcosm/container-lifecycle:latest
+    # The image defaults to USER 1001:1001; group_add grants access to the host docker.sock GID.
+    group_add:
+      - "${DOCKER_GID:?set DOCKER_GID in .env (from: stat -c '%g' /var/run/docker.sock)}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      # :ro prevents modifying or unlinking the socket node; Docker API calls remain read-write.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      AUTH_TOKEN: "${AUTH_TOKEN:?set AUTH_TOKEN in .env (generate: openssl rand -hex 32)}"
+      # Protect dozzle so agents cannot stop, restart, or remove their log backend.
+      # Append other critical containers (databases, reverse proxies, VPNs), comma-separated.
+      DENY_LIST: "dozzle"
+    restart: unless-stopped
+
+  dozzle:
+    # Pinned tag; bump intentionally when upgrading Dozzle.
+    image: amir20/dozzle:v11.6.7
+    # Explicit name keeps DENY_LIST: "dozzle" matching regardless of Compose project prefix.
+    container_name: dozzle
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      # Bound to 8081 to avoid colliding with container-lifecycle on 8080.
+      - "127.0.0.1:8081:8080"
+    environment:
+      DOZZLE_ENABLE_MCP: "true"
+    restart: unless-stopped

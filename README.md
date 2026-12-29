@@ -89,6 +89,58 @@ To deploy the hardened Compose file on a Docker host:
 
 On hosts where `/var/run/docker.sock` is owned by `0:0` with mode `660` (for example some NAS appliances without a `docker` group), set `DOCKER_GID=0`.
 
+### Using alongside Dozzle
+
+Use [`examples/compose-dozzle-example.yaml`](examples/compose-dozzle-example.yaml) to run `container-lifecycle` side by side with [Dozzle](https://github.com/amir20/dozzle) for read-only container logs and stats over Dozzle's native MCP endpoint (`/api/mcp`).
+
+1. Create a `.env` file next to your `compose.yaml`:
+
+   ```bash
+   cat <<EOF > .env
+   DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
+   AUTH_TOKEN=$(openssl rand -hex 32)
+   EOF
+   ```
+
+2. Copy [`examples/compose-dozzle-example.yaml`](examples/compose-dozzle-example.yaml) to `compose.yaml`, append any other critical containers (databases, reverse proxies, VPNs) to `DENY_LIST`, and start the stack:
+
+   ```bash
+   docker compose up -d
+   ```
+
+The two services stay decoupled on non-colliding loopback ports:
+
+- `http://127.0.0.1:8080/mcp` — `container-lifecycle` (`Authorization: Bearer <AUTH_TOKEN>`)
+- `http://127.0.0.1:8081/` and `http://127.0.0.1:8081/api/mcp` — Dozzle Web UI and stateless Streamable HTTP MCP endpoint
+
+> **Security note:** With `DOZZLE_AUTH_PROVIDER` unset (`none`, Dozzle's default), Dozzle ignores `DOZZLE_MCP_TOKEN` and serves both the Web UI and `/api/mcp` without authentication. Loopback binding (`127.0.0.1:8081`) is the access boundary in the example file. Do not bind port `8081` to a LAN interface without enabling `DOZZLE_AUTH_PROVIDER` (`simple` or `oidc`) and TLS — see the [Dozzle MCP documentation](https://dozzle.dev/guide/mcp).
+
+Configure both servers in your MCP client:
+
+```json
+{
+  "mcpServers": {
+    "container-lifecycle": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer <your-auth-token>"
+      }
+    },
+    "dozzle": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8081/api/mcp"
+    }
+  }
+}
+```
+
+If you enable `DOZZLE_AUTH_PROVIDER` (`simple` or `oidc`) with `DOZZLE_MCP_TOKEN`, add `"headers": { "Authorization": "Bearer <your-dozzle-mcp-token>" }` to the `dozzle` entry.
+
+- **Read-only agents:** Configure only the `dozzle` entry so triage agents never receive `container-lifecycle`'s `AUTH_TOKEN`. Because Dozzle logs are unredacted and may contain secrets printed to stdout/stderr, grant access only to agents trusted with host-wide log visibility.
+- **Verify protection:** Keep `container_name: dozzle` so `DENY_LIST: "dozzle"` matches regardless of the Compose project name. After startup, call `list_containers` on `container-lifecycle` and confirm `dozzle` reports `denied: true`.
+- **Multi-host caution:** If you later attach remote hosts to Dozzle, mutating agents should resolve mutation targets through `container-lifecycle`'s `list_containers` so a remote container name is not confused with a local one.
+
 ## Configuration
 
 All configuration is via environment variables (7 total):
